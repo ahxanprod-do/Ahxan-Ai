@@ -1,0 +1,6 @@
+{
+  "name": "AhxanAI Lab",
+  "description": "All-in-one native Android AI studio with Gemini chat, voice assistant, 20 AI tools, developer API platform, subscriptions, and admin management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

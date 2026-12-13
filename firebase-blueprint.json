@@ -1,0 +1,283 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "AhxanAI Lab user account, subscription tier, credit balance, and preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "email": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "planId": { "type": "string", "enum": ["free", "starter", "creator", "pro", "ultra", "enterprise"] },
+        "creditsBalance": { "type": "integer" },
+        "monthlyCreditsLimit": { "type": "integer" },
+        "apiRequestsUsed": { "type": "integer" },
+        "apiRequestsLimit": { "type": "integer" },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "suspended": { "type": "boolean" },
+        "preferredTheme": { "type": "string", "enum": ["system", "dark", "light"] },
+        "preferredModelId": { "type": "string" },
+        "ttsVoiceRate": { "type": "number" },
+        "ttsVoicePitch": { "type": "number" },
+        "subscriptionExpiresAt": { "type": "string", "format": "date-time" },
+        "lastCreditResetAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "email", "planId", "creditsBalance", "monthlyCreditsLimit", "apiRequestsUsed", "apiRequestsLimit", "role", "suspended", "preferredTheme", "preferredModelId", "ttsVoiceRate", "ttsVoicePitch", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "AI Chat conversation metadata owned by a user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "modelId": { "type": "string" },
+        "lastMessagePreview": { "type": "string" },
+        "messageCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "modelId", "lastMessagePreview", "messageCount", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Individual message turn inside a user conversation.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "conversationId": { "type": "string" },
+        "role": { "type": "string", "enum": ["user", "model"] },
+        "text": { "type": "string" },
+        "modelId": { "type": "string" },
+        "creditsUsed": { "type": "integer" },
+        "hasAttachment": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "conversationId", "role", "text", "modelId", "creditsUsed", "hasAttachment", "createdAt"]
+    },
+    "ToolRun": {
+      "title": "ToolRun",
+      "description": "Recorded execution of one of the 20 AI Tools.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "toolId": { "type": "string" },
+        "toolName": { "type": "string" },
+        "promptPreview": { "type": "string" },
+        "outputPreview": { "type": "string" },
+        "modelId": { "type": "string" },
+        "creditsUsed": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "toolId", "toolName", "promptPreview", "outputPreview", "modelId", "creditsUsed", "createdAt"]
+    },
+    "DeveloperApiKey": {
+      "title": "DeveloperApiKey",
+      "description": "Hashed Developer API key metadata (raw key shown only once on creation).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "keyPrefix": { "type": "string" },
+        "keyHash": { "type": "string" },
+        "revoked": { "type": "boolean" },
+        "requestsCount": { "type": "integer" },
+        "lastUsedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "keyPrefix", "keyHash", "revoked", "requestsCount", "createdAt", "updatedAt"]
+    },
+    "ApiRequestLog": {
+      "title": "ApiRequestLog",
+      "description": "Developer API request analytics record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "keyId": { "type": "string" },
+        "endpoint": { "type": "string" },
+        "modelId": { "type": "string" },
+        "statusCode": { "type": "integer" },
+        "success": { "type": "boolean" },
+        "creditsCharged": { "type": "integer" },
+        "latencyMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "keyId", "endpoint", "modelId", "statusCode", "success", "creditsCharged", "latencyMs", "createdAt"]
+    },
+    "SubscriptionOrder": {
+      "title": "SubscriptionOrder",
+      "description": "PayZapi subscription checkout order (verified via /check without webhooks).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "planId": { "type": "string" },
+        "planName": { "type": "string" },
+        "amountInr": { "type": "integer" },
+        "provider": { "type": "string", "enum": ["fampay", "paytm", "bharatpe", "binance"] },
+        "payzapiOrderId": { "type": "string" },
+        "checkoutUrl": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "successful", "failed", "expired"] },
+        "creditsToGrant": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "planId", "planName", "amountInr", "provider", "payzapiOrderId", "checkoutUrl", "status", "creditsToGrant", "createdAt", "updatedAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "User notification feed item.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "category": { "type": "string" },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "body", "category", "read", "createdAt"]
+    },
+    "SubscriptionPlan": {
+      "title": "SubscriptionPlan",
+      "description": "Admin-editable subscription tier.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "priceInr": { "type": "integer" },
+        "creditsPerMonth": { "type": "integer" },
+        "apiRequestsPerMonth": { "type": "integer" },
+        "maxApiKeys": { "type": "integer" },
+        "modelsLabel": { "type": "string" },
+        "customPricing": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "sortOrder": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "priceInr", "creditsPerMonth", "apiRequestsPerMonth", "maxApiKeys", "modelsLabel", "customPricing", "enabled", "sortOrder", "updatedAt"]
+    },
+    "AiModelConfig": {
+      "title": "AiModelConfig",
+      "description": "Centralized AI provider and model configuration managed by Admin.",
+      "type": "object",
+      "properties": {
+        "providerName": { "type": "string" },
+        "modelId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "category": { "type": "string" },
+        "creditCost": { "type": "integer" },
+        "rateLimitRpm": { "type": "integer" },
+        "enabled": { "type": "boolean" },
+        "defaultModel": { "type": "boolean" },
+        "fallbackModelId": { "type": "string" },
+        "supportsVision": { "type": "boolean" },
+        "supportsImageGen": { "type": "boolean" },
+        "description": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["providerName", "modelId", "displayName", "category", "creditCost", "rateLimitRpm", "enabled", "defaultModel", "fallbackModelId", "supportsVision", "supportsImageGen", "description", "updatedAt"]
+    },
+    "AiToolConfig": {
+      "title": "AiToolConfig",
+      "description": "Admin configuration for each of the 20 AI Tools.",
+      "type": "object",
+      "properties": {
+        "toolId": { "type": "string" },
+        "name": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "creditCost": { "type": "integer" },
+        "assignedModelId": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["toolId", "name", "enabled", "creditCost", "assignedModelId", "updatedAt"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Global banners, announcements, FAQs, and maintenance settings.",
+      "type": "object",
+      "properties": {
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string" },
+        "bannerTitle": { "type": "string" },
+        "bannerSubtitle": { "type": "string" },
+        "bannerEnabled": { "type": "boolean" },
+        "announcementText": { "type": "string" },
+        "faqsSummary": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["maintenanceMode", "maintenanceMessage", "bannerTitle", "bannerSubtitle", "bannerEnabled", "announcementText", "faqsSummary", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable admin audit log entry.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "action": { "type": "string" },
+        "targetType": { "type": "string" },
+        "targetId": { "type": "string" },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "adminEmail", "action", "targetType", "targetId", "details", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles, credits, and subscription state."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "User chat conversations."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages within a conversation."
+    },
+    "/users/{userId}/tool_runs/{runId}": {
+      "schema": { "$ref": "#/entities/ToolRun" },
+      "description": "History of AI tool runs."
+    },
+    "/users/{userId}/api_keys/{keyId}": {
+      "schema": { "$ref": "#/entities/DeveloperApiKey" },
+      "description": "Hashed Developer API keys."
+    },
+    "/users/{userId}/api_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ApiRequestLog" },
+      "description": "Developer API request history."
+    },
+    "/users/{userId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/SubscriptionOrder" },
+      "description": "PayZapi subscription orders."
+    },
+    "/users/{userId}/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "In-app user notifications."
+    },
+    "/plans/{planId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPlan" },
+      "description": "Subscription plans catalog."
+    },
+    "/ai_models/{modelId}": {
+      "schema": { "$ref": "#/entities/AiModelConfig" },
+      "description": "AI provider models catalog."
+    },
+    "/ai_tools_config/{toolId}": {
+      "schema": { "$ref": "#/entities/AiToolConfig" },
+      "description": "Admin-managed AI tool configuration."
+    },
+    "/app_config/{docId}": {
+      "schema": { "$ref": "#/entities/AppConfig" },
+      "description": "Global app banners, announcements, FAQs, and maintenance settings."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Admin audit trail."
+    }
+  }
+}

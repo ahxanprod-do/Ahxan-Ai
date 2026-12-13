@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: ahxanai-lab-backend
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CORS_ORIGIN
+        value: https://ahxanai.xo.je
+      - key: FIREBASE_PROJECT_ID
+        value: gen-lang-client-0434181849
+      - key: FIRESTORE_DATABASE_ID
+        value: ai-studio-android-ahxanail-34126569-31c8-4496-94ef-4750db00d8ad
+      - key: BOOTSTRAP_ADMIN_EMAIL
+        value: ahxantalib@gmail.com
+      - key: PAYZAPI_BASE_URL
+        value: https://payzapi.in/api/v1
+      - key: PAYZAPI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false

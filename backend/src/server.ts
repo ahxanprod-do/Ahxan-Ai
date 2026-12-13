@@ -1,0 +1,744 @@
+import "dotenv/config";
+import crypto from "node:crypto";
+import express, { NextFunction, Request, Response } from "express";
+import cors from "cors";
+import helmet from "helmet";
+import { initializeApp, applicationDefault, cert, ServiceAccount } from "firebase-admin/app";
+import { getAuth, DecodedIdToken } from "firebase-admin/auth";
+import { FieldValue, getFirestore, Timestamp } from "firebase-admin/firestore";
+
+const app = express();
+app.use(helmet());
+app.use(express.json({ limit: "2mb" }));
+
+const allowedOrigins = new Set(
+  (process.env.CORS_ORIGIN || "https://ahxanai.xo.je,http://localhost:8787")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      // Native Android OkHttpClient calls omit Origin; browser requests from allowedOrigins are permitted.
+      if (!origin || allowedOrigins.has(origin)) {
+        callback(null, true);
+      } else {
+        callback(new Error("CORS origin not allowed"));
+      }
+    },
+  })
+);
+
+const projectId = process.env.FIREBASE_PROJECT_ID || "gen-lang-client-0434181849";
+const databaseId =
+  process.env.FIRESTORE_DATABASE_ID ||
+  "ai-studio-android-ahxanail-34126569-31c8-4496-94ef-4750db00d8ad";
+
+function resolveFirebaseCredential() {
+  const rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
+  if (rawJson) {
+    const jsonString = rawJson.startsWith("{")
+      ? rawJson
+      : Buffer.from(rawJson, "base64").toString("utf8");
+    const parsed = JSON.parse(jsonString) as ServiceAccount;
+    return cert(parsed);
+  }
+  return applicationDefault();
+}
+
+const firebaseApp = initializeApp({
+  credential: resolveFirebaseCredential(),
+  projectId,
+});
+
+const auth = getAuth(firebaseApp);
+const db = getFirestore(firebaseApp, databaseId);
+
+const PAYZAPI_BASE_URL = (process.env.PAYZAPI_BASE_URL || "https://payzapi.in/api/v1").replace(
+  /\/+$/,
+  ""
+);
+const PAYZAPI_API_KEY = process.env.PAYZAPI_API_KEY || "";
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+const BOOTSTRAP_ADMIN_EMAIL = process.env.BOOTSTRAP_ADMIN_EMAIL || "ahxantalib@gmail.com";
+
+// In-memory sliding window rate limiter per API key (RPM)
+const rateBuckets = new Map<string, number[]>();
+function checkRateLimit(keyId: string, limitPerMinute: number): boolean {
+  const now = Date.now();
+  const windowStart = now - 60_000;
+  const timestamps = (rateBuckets.get(keyId) || []).filter((t) => t > windowStart);
+  if (timestamps.length >= limitPerMinute) {
+    rateBuckets.set(keyId, timestamps);
+    return false;
+  }
+  timestamps.push(now);
+  rateBuckets.set(keyId, timestamps);
+  return true;
+}
+
+interface AuthedRequest extends Request {
+  firebaseUser?: DecodedIdToken;
+}
+
+async function requireFirebaseAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  const header = req.header("Authorization") || "";
+  if (!header.startsWith("Bearer ")) {
+    res.status(401).json({ error: "Missing Bearer Firebase ID token" });
+    return;
+  }
+  const token = header.slice("Bearer ".length).trim();
+  try {
+    const decoded = await auth.verifyIdToken(token);
+    req.firebaseUser = decoded;
+    next();
+  } catch {
+    res.status(401).json({ error: "Invalid or expired Firebase ID token" });
+  }
+}
+
+async function isVerifiedAdmin(uid: string, token?: DecodedIdToken): Promise<boolean> {
+  if (token?.email_verified && token.email === BOOTSTRAP_ADMIN_EMAIL) {
+    return true;
+  }
+  const adminSnap = await db.collection("admins").doc(uid).get();
+  return adminSnap.exists;
+}
+
+async function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+  const user = req.firebaseUser;
+  if (!user) {
+    res.status(401).json({ error: "Authentication required" });
+    return;
+  }
+  const ok = await isVerifiedAdmin(user.uid, user);
+  if (!ok) {
+    res.status(403).json({ error: "Admin privileges required" });
+    return;
+  }
+  next();
+}
+
+function sha256Hex(raw: string): string {
+  return crypto.createHash("sha256").update(raw).digest("hex");
+}
+
+app.get("/health", (_req, res) => {
+  res.json({
+    ok: true,
+    service: "ahxanai-lab-backend",
+    payzapiConfigured: Boolean(PAYZAPI_API_KEY && PAYZAPI_API_KEY !== "YOUR_NEW_API_KEY"),
+    upstreamAiConfigured: Boolean(GEMINI_API_KEY && GEMINI_API_KEY !== "YOUR_SERVER_GEMINI_API_KEY"),
+  });
+});
+
+// ============================================================================
+// 1. DEVELOPER API GATEWAY (/api/v1/*)
+// ============================================================================
+interface ApiCallerContext {
+  uid: string;
+  keyId: string;
+  modelId: string;
+  creditCost: number;
+}
+
+async function authenticateAndReserveCredits(
+  req: Request,
+  requestedModel: string,
+  defaultCost: number
+): Promise<{ ctx?: ApiCallerContext; errorStatus?: number; errorMessage?: string }> {
+  const header = req.header("Authorization") || "";
+  if (!header.startsWith("Bearer ")) {
+    return { errorStatus: 401, errorMessage: "Missing Authorization: Bearer YOUR_AHXANAI_API_KEY" };
+  }
+  const rawKey = header.slice("Bearer ".length).trim();
+  if (!rawKey.startsWith("ax_") || rawKey.length < 24) {
+    return { errorStatus: 401, errorMessage: "Invalid AhxanAI API key format" };
+  }
+
+  const keyHash = sha256Hex(rawKey);
+  const keySnap = await db.collectionGroup("api_keys").where("keyHash", "==", keyHash).limit(1).get();
+  if (keySnap.empty) {
+    return { errorStatus: 401, errorMessage: "API key not recognized" };
+  }
+
+  const keyDoc = keySnap.docs[0];
+  const keyData = keyDoc.data();
+  if (keyData.revoked === true) {
+    return { errorStatus: 403, errorMessage: "API key has been revoked" };
+  }
+
+  const uid = String(keyData.userId);
+  const modelSnap = await db.collection("ai_models").doc(requestedModel).get();
+  const modelData = modelSnap.exists ? modelSnap.data() : undefined;
+  if (modelData && modelData.enabled === false) {
+    return { errorStatus: 403, errorMessage: `Model '${requestedModel}' is currently disabled` };
+  }
+
+  const rpmLimit = Number(modelData?.rateLimitRpm ?? 30);
+  if (!checkRateLimit(keyDoc.id, rpmLimit)) {
+    return { errorStatus: 429, errorMessage: "Rate limit exceeded. Retry after 60 seconds." };
+  }
+
+  const creditCost = Number(modelData?.creditCost ?? defaultCost);
+  const userRef = db.collection("users").doc(uid);
+
+  const txResult = await db.runTransaction(async (tx) => {
+    const userSnap = await tx.get(userRef);
+    if (!userSnap.exists) {
+      return { status: 404, msg: "User account not found" };
+    }
+    const user = userSnap.data()!;
+    if (user.suspended === true) {
+      return { status: 403, msg: "Account suspended" };
+    }
+    const used = Number(user.apiRequestsUsed ?? 0);
+    const limit = Number(user.apiRequestsLimit ?? 100);
+    if (used >= limit) {
+      return { status: 429, msg: "Monthly API request quota exhausted" };
+    }
+    const credits = Number(user.creditsBalance ?? 0);
+    if (credits < creditCost) {
+      return { status: 402, msg: "Insufficient credits for this request" };
+    }
+
+    tx.update(userRef, {
+      creditsBalance: credits - creditCost,
+      apiRequestsUsed: used + 1,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    tx.update(keyDoc.ref, {
+      requestsCount: FieldValue.increment(1),
+      lastUsedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return { status: 200, msg: "ok" };
+  });
+
+  if (txResult.status !== 200) {
+    return { errorStatus: txResult.status, errorMessage: txResult.msg };
+  }
+
+  return {
+    ctx: {
+      uid,
+      keyId: keyDoc.id,
+      modelId: requestedModel,
+      creditCost,
+    },
+  };
+}
+
+async function recordApiLog(
+  ctx: ApiCallerContext,
+  endpoint: string,
+  statusCode: number,
+  startedAt: number
+) {
+  await db
+    .collection("users")
+    .doc(ctx.uid)
+    .collection("api_logs")
+    .add({
+      userId: ctx.uid,
+      keyId: ctx.keyId,
+      endpoint,
+      modelId: ctx.modelId,
+      statusCode,
+      success: statusCode >= 200 && statusCode < 300,
+      creditsCharged: statusCode >= 200 && statusCode < 300 ? ctx.creditCost : 0,
+      latencyMs: Date.now() - startedAt,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+}
+
+async function callUpstreamGemini(modelId: string, payload: unknown): Promise<globalThis.Response> {
+  if (!GEMINI_API_KEY || GEMINI_API_KEY === "YOUR_SERVER_GEMINI_API_KEY") {
+    throw new Error("Server GEMINI_API_KEY is not configured.");
+  }
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    modelId
+  )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+app.post("/api/v1/chat/completions", async (req, res) => {
+  const startedAt = Date.now();
+  const model = typeof req.body?.model === "string" ? req.body.model : "gemini-4-hydrogen";
+  const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+  if (messages.length === 0) {
+    res.status(400).json({ error: "messages array is required" });
+    return;
+  }
+
+  const gate = await authenticateAndReserveCredits(req, model, 2);
+  if (!gate.ctx) {
+    res.status(gate.errorStatus || 401).json({ error: gate.errorMessage });
+    return;
+  }
+
+  try {
+    const contents = messages.map((m: { role?: string; content?: string }) => ({
+      role: m.role === "assistant" || m.role === "model" ? "model" : "user",
+      parts: [{ text: String(m.content || "") }],
+    }));
+    const upstream = await callUpstreamGemini(model, { contents });
+    const data = (await upstream.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      error?: { message?: string };
+    };
+    if (!upstream.ok) {
+      await recordApiLog(gate.ctx, "/api/v1/chat/completions", upstream.status, startedAt);
+      res.status(upstream.status).json({ error: data.error?.message || "Upstream model error" });
+      return;
+    }
+
+    const replyText =
+      data.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+    await recordApiLog(gate.ctx, "/api/v1/chat/completions", 200, startedAt);
+    res.json({
+      id: `chatcmpl_${crypto.randomUUID()}`,
+      object: "chat.completion",
+      model,
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: replyText },
+          finish_reason: "stop",
+        },
+      ],
+      usage: { credits_charged: gate.ctx.creditCost },
+    });
+  } catch (err) {
+    await recordApiLog(gate.ctx, "/api/v1/chat/completions", 502, startedAt);
+    res.status(502).json({ error: err instanceof Error ? err.message : "Gateway error" });
+  }
+});
+
+app.post("/api/v1/images/generations", async (req, res) => {
+  const startedAt = Date.now();
+  const model = typeof req.body?.model === "string" ? req.body.model : "gemini-nano-banana-2.1";
+  const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+  if (!prompt) {
+    res.status(400).json({ error: "prompt is required" });
+    return;
+  }
+
+  const gate = await authenticateAndReserveCredits(req, model, 8);
+  if (!gate.ctx) {
+    res.status(gate.errorStatus || 401).json({ error: gate.errorMessage });
+    return;
+  }
+
+  try {
+    const upstream = await callUpstreamGemini(model, {
+      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      generationConfig: { responseModalities: ["IMAGE"] },
+    });
+    const data = (await upstream.json()) as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> };
+      }>;
+      error?: { message?: string };
+    };
+    if (!upstream.ok) {
+      await recordApiLog(gate.ctx, "/api/v1/images/generations", upstream.status, startedAt);
+      res.status(upstream.status).json({ error: data.error?.message || "Upstream image error" });
+      return;
+    }
+
+    const imagePart = data.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    await recordApiLog(gate.ctx, "/api/v1/images/generations", 200, startedAt);
+    res.json({
+      created: Math.floor(Date.now() / 1000),
+      model,
+      data: imagePart?.inlineData
+        ? [{ b64_json: imagePart.inlineData.data, mime_type: imagePart.inlineData.mimeType }]
+        : [],
+      usage: { credits_charged: gate.ctx.creditCost },
+    });
+  } catch (err) {
+    await recordApiLog(gate.ctx, "/api/v1/images/generations", 502, startedAt);
+    res.status(502).json({ error: err instanceof Error ? err.message : "Gateway error" });
+  }
+});
+
+app.post("/api/v1/audio/speech", async (req, res) => {
+  const startedAt = Date.now();
+  const model = typeof req.body?.model === "string" ? req.body.model : "gemini-3.1-flash-tts-preview";
+  const input = typeof req.body?.input === "string" ? req.body.input.trim() : "";
+  if (!input) {
+    res.status(400).json({ error: "input text is required" });
+    return;
+  }
+
+  const gate = await authenticateAndReserveCredits(req, model, 3);
+  if (!gate.ctx) {
+    res.status(gate.errorStatus || 401).json({ error: gate.errorMessage });
+    return;
+  }
+
+  try {
+    const upstream = await callUpstreamGemini(model, {
+      contents: [{ role: "user", parts: [{ text: input }] }],
+      generationConfig: { responseModalities: ["AUDIO"] },
+    });
+    const data = (await upstream.json()) as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> };
+      }>;
+      error?: { message?: string };
+    };
+    if (!upstream.ok) {
+      await recordApiLog(gate.ctx, "/api/v1/audio/speech", upstream.status, startedAt);
+      res.status(upstream.status).json({ error: data.error?.message || "Upstream audio error" });
+      return;
+    }
+    const audioPart = data.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    await recordApiLog(gate.ctx, "/api/v1/audio/speech", 200, startedAt);
+    res.json({
+      model,
+      audio_base64: audioPart?.inlineData?.data || "",
+      mime_type: audioPart?.inlineData?.mimeType || "audio/wav",
+      usage: { credits_charged: gate.ctx.creditCost },
+    });
+  } catch (err) {
+    await recordApiLog(gate.ctx, "/api/v1/audio/speech", 502, startedAt);
+    res.status(502).json({ error: err instanceof Error ? err.message : "Gateway error" });
+  }
+});
+
+app.post("/api/v1/audio/transcriptions", async (req, res) => {
+  const startedAt = Date.now();
+  const model = typeof req.body?.model === "string" ? req.body.model : "gemini-4-hydrogen";
+  const audioBase64 = typeof req.body?.audio_base64 === "string" ? req.body.audio_base64 : "";
+  const mimeType = typeof req.body?.mime_type === "string" ? req.body.mime_type : "audio/mp3";
+  if (!audioBase64) {
+    res.status(400).json({ error: "audio_base64 is required" });
+    return;
+  }
+
+  const gate = await authenticateAndReserveCredits(req, model, 3);
+  if (!gate.ctx) {
+    res.status(gate.errorStatus || 401).json({ error: gate.errorMessage });
+    return;
+  }
+
+  try {
+    const upstream = await callUpstreamGemini(model, {
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { inlineData: { mimeType, data: audioBase64 } },
+            { text: "Transcribe this audio accurately and return plain text." },
+          ],
+        },
+      ],
+    });
+    const data = (await upstream.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      error?: { message?: string };
+    };
+    if (!upstream.ok) {
+      await recordApiLog(gate.ctx, "/api/v1/audio/transcriptions", upstream.status, startedAt);
+      res.status(upstream.status).json({ error: data.error?.message || "Upstream transcription error" });
+      return;
+    }
+    const transcript =
+      data.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+    await recordApiLog(gate.ctx, "/api/v1/audio/transcriptions", 200, startedAt);
+    res.json({ text: transcript, model, usage: { credits_charged: gate.ctx.creditCost } });
+  } catch (err) {
+    await recordApiLog(gate.ctx, "/api/v1/audio/transcriptions", 502, startedAt);
+    res.status(502).json({ error: err instanceof Error ? err.message : "Gateway error" });
+  }
+});
+
+// ============================================================================
+// 2. PAYZAPI PAYMENT GATEWAY (NO WEBHOOKS — DIRECT /check VERIFICATION)
+// ============================================================================
+const ALLOWED_PROVIDERS = new Set(["fampay", "paytm", "bharatpe", "binance"]);
+
+app.post("/api/payments/create", requireFirebaseAuth, async (req: AuthedRequest, res) => {
+  const uid = req.firebaseUser!.uid;
+  const planId = typeof req.body?.planId === "string" ? req.body.planId.trim() : "";
+  const provider =
+    typeof req.body?.provider === "string" && ALLOWED_PROVIDERS.has(req.body.provider)
+      ? req.body.provider
+      : "fampay";
+
+  if (!planId || planId === "free" || planId === "enterprise") {
+    res.status(400).json({ error: "Select a valid paid subscription plan" });
+    return;
+  }
+  if (!PAYZAPI_API_KEY || PAYZAPI_API_KEY === "YOUR_NEW_API_KEY") {
+    res.status(503).json({ error: "PAYZAPI_API_KEY is not configured on backend" });
+    return;
+  }
+
+  const planSnap = await db.collection("plans").doc(planId).get();
+  if (!planSnap.exists) {
+    res.status(404).json({ error: "Plan not found" });
+    return;
+  }
+  const plan = planSnap.data()!;
+  if (plan.enabled === false) {
+    res.status(400).json({ error: "Selected plan is currently disabled" });
+    return;
+  }
+
+  const amountInr = Number(plan.priceInr);
+  const creditsToGrant = Number(plan.creditsPerMonth);
+  const internalOrderId = `AX_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+
+  try {
+    const payzapiRes = await fetch(`${PAYZAPI_BASE_URL}/create`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": PAYZAPI_API_KEY,
+      },
+      body: JSON.stringify({
+        amount: amountInr,
+        order_id: internalOrderId,
+        provider,
+        customer_email: req.firebaseUser?.email || "",
+        customer_name: req.firebaseUser?.name || "AhxanAI User",
+      }),
+    });
+
+    const payzapiBody = (await payzapiRes.json()) as {
+      order_id?: string;
+      payment_url?: string;
+      checkout_url?: string;
+      message?: string;
+    };
+
+    if (!payzapiRes.ok) {
+      res.status(502).json({ error: payzapiBody.message || "PayZapi order creation failed" });
+      return;
+    }
+
+    const payzapiOrderId = String(payzapiBody.order_id || internalOrderId);
+    const checkoutUrl =
+      payzapiBody.payment_url ||
+      payzapiBody.checkout_url ||
+      `${PAYZAPI_BASE_URL}/pay/${encodeURIComponent(payzapiOrderId)}`;
+
+    await db
+      .collection("users")
+      .doc(uid)
+      .collection("orders")
+      .doc(internalOrderId)
+      .set({
+        userId: uid,
+        planId,
+        planName: String(plan.name),
+        amountInr,
+        provider,
+        payzapiOrderId,
+        checkoutUrl,
+        status: "pending",
+        creditsToGrant,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+
+    await db.collection("users").doc(uid).collection("notifications").add({
+      userId: uid,
+      title: "Payment Pending",
+      body: `Order ${internalOrderId} for ${plan.name} (₹${amountInr}) created via ${provider}.`,
+      category: "payment",
+      read: false,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+
+    res.json({
+      orderId: internalOrderId,
+      payzapiOrderId,
+      checkoutUrl,
+      amountInr,
+      provider,
+      status: "pending",
+    });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : "PayZapi network error" });
+  }
+});
+
+app.get("/api/payments/check", requireFirebaseAuth, async (req: AuthedRequest, res) => {
+  const uid = req.firebaseUser!.uid;
+  const orderId = typeof req.query.order_id === "string" ? req.query.order_id.trim() : "";
+  if (!orderId) {
+    res.status(400).json({ error: "order_id query parameter is required" });
+    return;
+  }
+  if (!PAYZAPI_API_KEY || PAYZAPI_API_KEY === "YOUR_NEW_API_KEY") {
+    res.status(503).json({ error: "PAYZAPI_API_KEY is not configured on backend" });
+    return;
+  }
+
+  const orderRef = db.collection("users").doc(uid).collection("orders").doc(orderId);
+  const orderSnap = await orderRef.get();
+  if (!orderSnap.exists) {
+    res.status(404).json({ error: "Order not found" });
+    return;
+  }
+  const order = orderSnap.data()!;
+  if (order.status === "successful") {
+    res.json({
+      orderId,
+      payzapiOrderId: order.payzapiOrderId,
+      status: "successful",
+      amountInr: order.amountInr,
+      planId: order.planId,
+      alreadyActivated: true,
+    });
+    return;
+  }
+
+  try {
+    const checkRes = await fetch(
+      `${PAYZAPI_BASE_URL}/check?order_id=${encodeURIComponent(String(order.payzapiOrderId))}`,
+      {
+        headers: { "x-api-key": PAYZAPI_API_KEY },
+      }
+    );
+    const checkBody = (await checkRes.json()) as {
+      order_id?: string;
+      status?: string;
+      amount?: number | string;
+      message?: string;
+    };
+    if (!checkRes.ok) {
+      res.status(502).json({ error: checkBody.message || "PayZapi status check failed" });
+      return;
+    }
+
+    const remoteOrderId = String(checkBody.order_id || "");
+    const remoteAmount = Number(checkBody.amount ?? 0);
+    const rawStatus = String(checkBody.status || "pending").toLowerCase();
+
+    if (remoteOrderId && remoteOrderId !== String(order.payzapiOrderId)) {
+      res.status(400).json({ error: "PayZapi order_id mismatch" });
+      return;
+    }
+
+    let normalizedStatus: "successful" | "pending" | "failed" | "expired" = "pending";
+    if (["success", "successful", "paid", "completed"].includes(rawStatus)) {
+      if (remoteAmount < Number(order.amountInr)) {
+        res.status(400).json({ error: "Verified payment amount is less than plan price" });
+        return;
+      }
+      normalizedStatus = "successful";
+    } else if (rawStatus === "failed") {
+      normalizedStatus = "failed";
+    } else if (rawStatus === "expired") {
+      normalizedStatus = "expired";
+    }
+
+    if (normalizedStatus === "successful") {
+      await db.runTransaction(async (tx) => {
+        const freshOrder = await tx.get(orderRef);
+        if (!freshOrder.exists || freshOrder.data()?.status === "successful") {
+          return; // Duplicate activation guard
+        }
+        const planSnap = await tx.get(db.collection("plans").doc(String(order.planId)));
+        const plan = planSnap.data();
+        const creditsToGrant = Number(plan?.creditsPerMonth ?? order.creditsToGrant ?? 0);
+        const apiLimit = Number(plan?.apiRequestsPerMonth ?? 1000);
+        const expiresAt = Timestamp.fromDate(new Date(Date.now() + 30 * 24 * 60 * 60 * 1000));
+
+        tx.update(orderRef, {
+          status: "successful",
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        tx.update(db.collection("users").doc(uid), {
+          planId: String(order.planId),
+          creditsBalance: FieldValue.increment(creditsToGrant),
+          monthlyCreditsLimit: creditsToGrant,
+          apiRequestsLimit: apiLimit,
+          apiRequestsUsed: 0,
+          subscriptionExpiresAt: expiresAt,
+          lastCreditResetAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      });
+
+      await db.collection("users").doc(uid).collection("notifications").add({
+        userId: uid,
+        title: "Subscription Activated",
+        body: `Payment verified! ${order.planName} is now active with ${order.creditsToGrant} credits.`,
+        category: "subscription",
+        read: false,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    } else {
+      await orderRef.update({
+        status: normalizedStatus,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+
+    res.json({
+      orderId,
+      payzapiOrderId: order.payzapiOrderId,
+      status: normalizedStatus,
+      amountInr: order.amountInr,
+      planId: order.planId,
+    });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : "PayZapi check error" });
+  }
+});
+
+// ============================================================================
+// 3. ADMIN ENDPOINTS (Server-verified admin role)
+// ============================================================================
+app.post("/api/admin/monthly-reset", requireFirebaseAuth, requireAdmin, async (req: AuthedRequest, res) => {
+  const usersSnap = await db.collection("users").get();
+  const plansSnap = await db.collection("plans").get();
+  const plansMap = new Map(plansSnap.docs.map((d) => [d.id, d.data()]));
+
+  let resetCount = 0;
+  const batch = db.batch();
+  for (const userDoc of usersSnap.docs) {
+    const u = userDoc.data();
+    const plan = plansMap.get(String(u.planId || "free"));
+    const credits = Number(plan?.creditsPerMonth ?? u.monthlyCreditsLimit ?? 100);
+    const apiLimit = Number(plan?.apiRequestsPerMonth ?? u.apiRequestsLimit ?? 100);
+    batch.update(userDoc.ref, {
+      creditsBalance: credits,
+      monthlyCreditsLimit: credits,
+      apiRequestsUsed: 0,
+      apiRequestsLimit: apiLimit,
+      lastCreditResetAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    resetCount += 1;
+  }
+  await batch.commit();
+
+  await db.collection("audit_logs").add({
+    adminUid: req.firebaseUser!.uid,
+    adminEmail: req.firebaseUser!.email || "",
+    action: "MONTHLY_CREDIT_RESET",
+    targetType: "users",
+    targetId: "all",
+    details: `Reset monthly credits and API quotas for ${resetCount} users.`,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  res.json({ ok: true, resetCount });
+});
+
+const port = Number(process.env.PORT || 8787);
+app.listen(port, "0.0.0.0", () => {
+  console.log(`AhxanAI Lab backend listening on 0.0.0.0:${port}`);
+});
