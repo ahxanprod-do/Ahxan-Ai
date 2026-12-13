@@ -2,7 +2,7 @@
 // Usage:
 //   BACKEND_URL=https://your-deployed-backend.example.com node backend/smoke-test.mjs
 
-const baseUrl = (process.env.BACKEND_URL || "http://127.0.0.1:8787").replace(/\/+$/, "");
+const baseUrl = (process.env.BACKEND_URL || "http://127.0.0.1:10000").replace(/\/+$/, "");
 
 async function check(name, path, options, expectedStatuses) {
   const res = await fetch(`${baseUrl}${path}`, options);

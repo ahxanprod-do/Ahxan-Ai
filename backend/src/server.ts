@@ -12,7 +12,7 @@ app.use(helmet());
 app.use(express.json({ limit: "2mb" }));
 
 const allowedOrigins = new Set(
-  (process.env.CORS_ORIGIN || "https://ahxanai.xo.je,http://localhost:8787")
+  (process.env.CORS_ORIGIN || "https://ahxanai.xo.je,http://localhost:10000")
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean)
@@ -36,12 +36,21 @@ const databaseId =
   "ai-studio-android-ahxanail-34126569-31c8-4496-94ef-4750db00d8ad";
 
 function resolveFirebaseCredential() {
-  const rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
+  let rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
   if (rawJson) {
+    if (
+      (rawJson.startsWith("'") && rawJson.endsWith("'")) ||
+      (rawJson.startsWith("\"") && rawJson.endsWith("\""))
+    ) {
+      rawJson = rawJson.slice(1, -1).trim();
+    }
     const jsonString = rawJson.startsWith("{")
       ? rawJson
       : Buffer.from(rawJson, "base64").toString("utf8");
-    const parsed = JSON.parse(jsonString) as ServiceAccount;
+    const parsed = JSON.parse(jsonString) as ServiceAccount & { private_key?: string };
+    if (typeof parsed.private_key === "string") {
+      parsed.private_key = parsed.private_key.replace(/\\n/g, "\n");
+    }
     return cert(parsed);
   }
   return applicationDefault();
@@ -123,6 +132,14 @@ async function requireAdmin(req: AuthedRequest, res: Response, next: NextFunctio
 function sha256Hex(raw: string): string {
   return crypto.createHash("sha256").update(raw).digest("hex");
 }
+
+app.get("/", (_req, res) => {
+  res.json({
+    ok: true,
+    service: "ahxanai-lab-backend",
+    health: "/health",
+  });
+});
 
 app.get("/health", (_req, res) => {
   res.json({
@@ -738,7 +755,8 @@ app.post("/api/admin/monthly-reset", requireFirebaseAuth, requireAdmin, async (r
   res.json({ ok: true, resetCount });
 });
 
-const port = Number(process.env.PORT || 8787);
+const parsedEnvPort = Number(process.env.PORT);
+const port = Number.isInteger(parsedEnvPort) && parsedEnvPort > 0 ? parsedEnvPort : 10000;
 app.listen(port, "0.0.0.0", () => {
-  console.log(`AhxanAI Lab backend listening on 0.0.0.0:${port}`);
+  console.log(`AhxanAI Lab backend listening on http://0.0.0.0:${port}`);
 });
