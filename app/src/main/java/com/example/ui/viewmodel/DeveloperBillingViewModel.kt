@@ -13,6 +13,7 @@ import com.example.data.model.SubscriptionOrder
 import com.example.data.model.SubscriptionPlan
 import com.example.data.network.ApiPlaygroundResult
 import com.example.data.network.BackendClient
+import com.example.data.network.BackendHealthResponse
 import com.example.data.network.PayzapiCreateResponse
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
@@ -26,6 +27,13 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+
+sealed interface BackendHealthUiState {
+    data object Unknown : BackendHealthUiState
+    data object Checking : BackendHealthUiState
+    data class Online(val health: BackendHealthResponse) : BackendHealthUiState
+    data class Offline(val message: String) : BackendHealthUiState
+}
 
 class DeveloperBillingViewModel(
     private val firestoreRepo: FirestoreRepository,
@@ -79,6 +87,9 @@ class DeveloperBillingViewModel(
     private val _activeCheckout = MutableStateFlow<PayzapiCreateResponse?>(null)
     val activeCheckout: StateFlow<PayzapiCreateResponse?> = _activeCheckout.asStateFlow()
 
+    private val _healthState = MutableStateFlow<BackendHealthUiState>(BackendHealthUiState.Unknown)
+    val healthState: StateFlow<BackendHealthUiState> = _healthState.asStateFlow()
+
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
@@ -86,6 +97,20 @@ class DeveloperBillingViewModel(
     val feedback: StateFlow<String?> = _feedback.asStateFlow()
 
     private var lastStatusCheckMs = 0L
+
+    fun checkBackendHealth(backendUrl: String) {
+        viewModelScope.launch {
+            _healthState.value = BackendHealthUiState.Checking
+            val res = backendClient.checkHealth(backendUrl)
+            _healthState.value = if (res.isSuccess) {
+                BackendHealthUiState.Online(res.getOrThrow())
+            } else {
+                BackendHealthUiState.Offline(
+                    res.exceptionOrNull()?.localizedMessage ?: "Backend unreachable at $backendUrl"
+                )
+            }
+        }
+    }
 
     fun createApiKey(name: String, maxKeysAllowed: Long) {
         viewModelScope.launch {
@@ -136,7 +161,7 @@ class DeveloperBillingViewModel(
         backendUrl: String,
         planId: String,
         provider: String,
-        onCheckoutUrlReady: (String) -> Unit
+        onCheckoutReady: (PayzapiCreateResponse) -> Unit = {}
     ) {
         viewModelScope.launch {
             _isBusy.value = true
@@ -148,10 +173,10 @@ class DeveloperBillingViewModel(
                 if (res.isSuccess) {
                     val created = res.getOrThrow()
                     _activeCheckout.value = created
-                    onCheckoutUrlReady(created.checkoutUrl)
+                    onCheckoutReady(created)
                 } else {
                     _feedback.value = res.exceptionOrNull()?.localizedMessage
-                        ?: "PayZapi checkout unavailable. Verify backend server & PAYZAPI_API_KEY."
+                        ?: "PayZapi checkout unavailable. Verify backend URL & PAYZAPI_API_KEY."
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -196,6 +221,42 @@ class DeveloperBillingViewModel(
                 throw e
             } catch (e: Exception) {
                 _feedback.value = e.localizedMessage ?: "Verification error"
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun verifyOrderUtr(backendUrl: String, orderId: String, utr: String) {
+        val cleanUtr = utr.trim()
+        if (cleanUtr.length < 6) {
+            _feedback.value = "Enter a valid 12-digit UPI UTR or transaction hash."
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            _feedback.value = null
+            try {
+                val token = Firebase.auth.currentUser?.getIdToken(false)?.await()?.token
+                    ?: throw IllegalStateException("Session expired. Sign in again.")
+                val res = backendClient.verifyPayzapiUtr(backendUrl, token, orderId, cleanUtr)
+                if (res.isSuccess) {
+                    val checked = res.getOrThrow()
+                    if (checked.status == "successful") {
+                        _feedback.value = "UTR verified! Subscription and credits are now active."
+                        _activeCheckout.value = null
+                    } else {
+                        _feedback.value = checked.message.ifBlank {
+                            "UTR submitted — payment still pending confirmation."
+                        }
+                    }
+                } else {
+                    _feedback.value = res.exceptionOrNull()?.localizedMessage ?: "UTR verification failed."
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _feedback.value = e.localizedMessage ?: "UTR verification error"
             } finally {
                 _isBusy.value = false
             }

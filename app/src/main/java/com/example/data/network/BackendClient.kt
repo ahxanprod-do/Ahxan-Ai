@@ -14,6 +14,10 @@ data class PayzapiCreateResponse(
     val orderId: String,
     val payzapiOrderId: String,
     val checkoutUrl: String,
+    val upiLink: String = "",
+    val qrData: String = "",
+    val payableAmount: Double = 0.0,
+    val expiresAt: String = "",
     val amountInr: Long,
     val provider: String,
     val status: String
@@ -24,7 +28,16 @@ data class PayzapiCheckResponse(
     val payzapiOrderId: String,
     val status: String,
     val amountInr: Long,
-    val planId: String
+    val planId: String,
+    val message: String = ""
+)
+
+data class BackendHealthResponse(
+    val ok: Boolean,
+    val service: String,
+    val payzapiConfigured: Boolean,
+    val upstreamAiConfigured: Boolean,
+    val latencyMs: Long
 )
 
 data class ApiPlaygroundResult(
@@ -42,6 +55,56 @@ class BackendClient {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
+    private fun normalizeBaseUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim().trimEnd('/')
+        if (trimmed.isBlank()) {
+            throw IllegalArgumentException("Backend URL is empty. Enter your Render/Cloud Run HTTPS URL.")
+        }
+        return if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            trimmed
+        } else if (trimmed.startsWith("localhost", ignoreCase = true) ||
+            trimmed.startsWith("10.0.2.2") ||
+            trimmed.startsWith("127.0.0.1")
+        ) {
+            "http://$trimmed"
+        } else {
+            "https://$trimmed"
+        }
+    }
+
+    suspend fun checkHealth(baseUrl: String): Result<BackendHealthResponse> = withContext(Dispatchers.IO) {
+        val started = System.currentTimeMillis()
+        try {
+            val cleanBase = normalizeBaseUrl(baseUrl)
+            val req = Request.Builder()
+                .url("$cleanBase/health")
+                .get()
+                .build()
+            client.newCall(req).execute().use { res ->
+                val raw = res.body?.string().orEmpty()
+                val json = runCatching { JSONObject(raw) }.getOrNull()
+                if (!res.isSuccessful || json == null) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Health check HTTP ${res.code}")
+                    )
+                }
+                Result.success(
+                    BackendHealthResponse(
+                        ok = json.optBoolean("ok", false),
+                        service = json.optString("service", "ahxanai-lab-backend"),
+                        payzapiConfigured = json.optBoolean("payzapiConfigured", false),
+                        upstreamAiConfigured = json.optBoolean("upstreamAiConfigured", false),
+                        latencyMs = System.currentTimeMillis() - started
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     suspend fun createPayzapiOrder(
         baseUrl: String,
         firebaseIdToken: String,
@@ -49,12 +112,13 @@ class BackendClient {
         provider: String
     ): Result<PayzapiCreateResponse> = withContext(Dispatchers.IO) {
         try {
+            val cleanBase = normalizeBaseUrl(baseUrl)
             val payload = JSONObject().apply {
                 put("planId", planId)
                 put("provider", provider)
             }.toString()
             val req = Request.Builder()
-                .url("${baseUrl.trimEnd('/')}/api/payments/create")
+                .url("$cleanBase/api/payments/create")
                 .addHeader("Authorization", "Bearer $firebaseIdToken")
                 .post(payload.toRequestBody(jsonMediaType))
                 .build()
@@ -66,9 +130,13 @@ class BackendClient {
                     return@withContext Result.failure(IllegalStateException(msg))
                 }
                 val parsed = PayzapiCreateResponse(
-                    orderId = json?.getString("orderId").orEmpty(),
-                    payzapiOrderId = json?.getString("payzapiOrderId").orEmpty(),
-                    checkoutUrl = json?.getString("checkoutUrl").orEmpty(),
+                    orderId = json?.optString("orderId").orEmpty(),
+                    payzapiOrderId = json?.optString("payzapiOrderId").orEmpty(),
+                    checkoutUrl = json?.optString("checkoutUrl").orEmpty(),
+                    upiLink = json?.optString("upiLink").orEmpty(),
+                    qrData = json?.optString("qrData").orEmpty(),
+                    payableAmount = json?.optDouble("payableAmount", 0.0) ?: 0.0,
+                    expiresAt = json?.optString("expiresAt").orEmpty(),
                     amountInr = json?.optLong("amountInr", 0L) ?: 0L,
                     provider = json?.optString("provider", provider).orEmpty(),
                     status = json?.optString("status", "pending").orEmpty()
@@ -86,8 +154,9 @@ class BackendClient {
         orderId: String
     ): Result<PayzapiCheckResponse> = withContext(Dispatchers.IO) {
         try {
+            val cleanBase = normalizeBaseUrl(baseUrl)
             val req = Request.Builder()
-                .url("${baseUrl.trimEnd('/')}/api/payments/check?order_id=$orderId")
+                .url("$cleanBase/api/payments/check?order_id=$orderId")
                 .addHeader("Authorization", "Bearer $firebaseIdToken")
                 .get()
                 .build()
@@ -104,7 +173,48 @@ class BackendClient {
                         payzapiOrderId = json?.optString("payzapiOrderId").orEmpty(),
                         status = json?.optString("status", "pending").orEmpty(),
                         amountInr = json?.optLong("amountInr", 0L) ?: 0L,
-                        planId = json?.optString("planId").orEmpty()
+                        planId = json?.optString("planId").orEmpty(),
+                        message = json?.optString("message").orEmpty()
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun verifyPayzapiUtr(
+        baseUrl: String,
+        firebaseIdToken: String,
+        orderId: String,
+        utr: String
+    ): Result<PayzapiCheckResponse> = withContext(Dispatchers.IO) {
+        try {
+            val cleanBase = normalizeBaseUrl(baseUrl)
+            val payload = JSONObject().apply {
+                put("orderId", orderId)
+                put("utr", utr.trim())
+            }.toString()
+            val req = Request.Builder()
+                .url("$cleanBase/api/payments/verify")
+                .addHeader("Authorization", "Bearer $firebaseIdToken")
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { res ->
+                val raw = res.body?.string().orEmpty()
+                val json = runCatching { JSONObject(raw) }.getOrNull()
+                if (!res.isSuccessful) {
+                    val msg = json?.optString("error")?.ifBlank { null } ?: "Backend HTTP ${res.code}"
+                    return@withContext Result.failure(IllegalStateException(msg))
+                }
+                Result.success(
+                    PayzapiCheckResponse(
+                        orderId = json?.optString("orderId", orderId).orEmpty(),
+                        payzapiOrderId = json?.optString("payzapiOrderId").orEmpty(),
+                        status = json?.optString("status", "pending").orEmpty(),
+                        amountInr = json?.optLong("amountInr", 0L) ?: 0L,
+                        planId = json?.optString("planId").orEmpty(),
+                        message = json?.optString("message").orEmpty()
                     )
                 )
             }
@@ -122,6 +232,7 @@ class BackendClient {
     ): Result<ApiPlaygroundResult> = withContext(Dispatchers.IO) {
         val started = System.currentTimeMillis()
         try {
+            val cleanBase = normalizeBaseUrl(baseUrl)
             val bodyJson = when (endpointPath) {
                 "/api/v1/chat/completions" -> JSONObject().apply {
                     put("model", modelId)
@@ -145,7 +256,7 @@ class BackendClient {
                 }
             }
             val req = Request.Builder()
-                .url("${baseUrl.trimEnd('/')}$endpointPath")
+                .url("$cleanBase$endpointPath")
                 .addHeader("Authorization", "Bearer $apiKey")
                 .post(bodyJson.toString().toRequestBody(jsonMediaType))
                 .build()
@@ -169,8 +280,9 @@ class BackendClient {
         firebaseIdToken: String
     ): Result<Int> = withContext(Dispatchers.IO) {
         try {
+            val cleanBase = normalizeBaseUrl(baseUrl)
             val req = Request.Builder()
-                .url("${baseUrl.trimEnd('/')}/api/admin/monthly-reset")
+                .url("$cleanBase/api/admin/monthly-reset")
                 .addHeader("Authorization", "Bearer $firebaseIdToken")
                 .post("{}".toRequestBody(jsonMediaType))
                 .build()

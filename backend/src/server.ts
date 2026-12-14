@@ -3,9 +3,10 @@ import crypto from "node:crypto";
 import express, { NextFunction, Request, Response } from "express";
 import cors from "cors";
 import helmet from "helmet";
-import { initializeApp, applicationDefault, cert, ServiceAccount } from "firebase-admin/app";
+import { initializeApp } from "firebase-admin/app";
 import { getAuth, DecodedIdToken } from "firebase-admin/auth";
 import { FieldValue, getFirestore, Timestamp } from "firebase-admin/firestore";
+import { resolveFirebaseCredential } from "./firebaseCredential.js";
 
 const app = express();
 app.use(helmet());
@@ -30,36 +31,22 @@ app.use(
   })
 );
 
-const projectId = process.env.FIREBASE_PROJECT_ID || "gen-lang-client-0434181849";
+const resolvedCred = resolveFirebaseCredential(process.env);
+const projectId =
+  process.env.FIREBASE_PROJECT_ID ||
+  resolvedCred.serviceAccountProjectId ||
+  "gen-lang-client-0434181849";
 const databaseId =
   process.env.FIRESTORE_DATABASE_ID ||
   "ai-studio-android-ahxanail-34126569-31c8-4496-94ef-4750db00d8ad";
 
-function resolveFirebaseCredential() {
-  let rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
-  if (rawJson) {
-    if (
-      (rawJson.startsWith("'") && rawJson.endsWith("'")) ||
-      (rawJson.startsWith("\"") && rawJson.endsWith("\""))
-    ) {
-      rawJson = rawJson.slice(1, -1).trim();
-    }
-    const jsonString = rawJson.startsWith("{")
-      ? rawJson
-      : Buffer.from(rawJson, "base64").toString("utf8");
-    const parsed = JSON.parse(jsonString) as ServiceAccount & { private_key?: string };
-    if (typeof parsed.private_key === "string") {
-      parsed.private_key = parsed.private_key.replace(/\\n/g, "\n");
-    }
-    return cert(parsed);
-  }
-  return applicationDefault();
-}
-
 const firebaseApp = initializeApp({
-  credential: resolveFirebaseCredential(),
+  credential: resolvedCred.credential,
   projectId,
 });
+console.log(
+  `Firebase Admin initialized via ${resolvedCred.source} (project: ${projectId})`
+);
 
 const auth = getAuth(firebaseApp);
 const db = getFirestore(firebaseApp, databaseId);
@@ -145,6 +132,9 @@ app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     service: "ahxanai-lab-backend",
+    firebaseProjectId: projectId,
+    firestoreDatabaseId: databaseId,
+    payzapiBaseUrl: PAYZAPI_BASE_URL,
     payzapiConfigured: Boolean(PAYZAPI_API_KEY && PAYZAPI_API_KEY !== "YOUR_NEW_API_KEY"),
     upstreamAiConfigured: Boolean(GEMINI_API_KEY && GEMINI_API_KEY !== "YOUR_SERVER_GEMINI_API_KEY"),
   });
@@ -478,9 +468,68 @@ app.post("/api/v1/audio/transcriptions", async (req, res) => {
 });
 
 // ============================================================================
-// 2. PAYZAPI PAYMENT GATEWAY (NO WEBHOOKS — DIRECT /check VERIFICATION)
+// 2. PAYZAPI PAYMENT GATEWAY (NO WEBHOOKS — DIRECT /check & /verify)
 // ============================================================================
 const ALLOWED_PROVIDERS = new Set(["fampay", "paytm", "bharatpe", "binance"]);
+
+const DEFAULT_PLANS: Record<
+  string,
+  { name: string; priceInr: number; creditsPerMonth: number; apiRequestsPerMonth: number; enabled: boolean }
+> = {
+  starter: { name: "STARTER", priceInr: 99, creditsPerMonth: 1000, apiRequestsPerMonth: 1000, enabled: true },
+  creator: { name: "CREATOR", priceInr: 299, creditsPerMonth: 5000, apiRequestsPerMonth: 5000, enabled: true },
+  pro: { name: "PRO", priceInr: 799, creditsPerMonth: 20000, apiRequestsPerMonth: 20000, enabled: true },
+  ultra: { name: "ULTRA", priceInr: 1499, creditsPerMonth: 50000, apiRequestsPerMonth: 50000, enabled: true },
+};
+
+async function resolvePlan(planId: string) {
+  const planSnap = await db.collection("plans").doc(planId).get();
+  if (planSnap.exists) {
+    return planSnap.data()!;
+  }
+  return DEFAULT_PLANS[planId] || null;
+}
+
+async function activatePaidOrder(
+  uid: string,
+  orderRef: FirebaseFirestore.DocumentReference,
+  order: FirebaseFirestore.DocumentData
+) {
+  await db.runTransaction(async (tx) => {
+    const freshOrder = await tx.get(orderRef);
+    if (!freshOrder.exists || freshOrder.data()?.status === "successful") {
+      return; // Duplicate activation guard
+    }
+    const plan = await resolvePlan(String(order.planId));
+    const creditsToGrant = Number(plan?.creditsPerMonth ?? order.creditsToGrant ?? 0);
+    const apiLimit = Number(plan?.apiRequestsPerMonth ?? 1000);
+    const expiresAt = Timestamp.fromDate(new Date(Date.now() + 30 * 24 * 60 * 60 * 1000));
+
+    tx.update(orderRef, {
+      status: "successful",
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    tx.update(db.collection("users").doc(uid), {
+      planId: String(order.planId),
+      creditsBalance: FieldValue.increment(creditsToGrant),
+      monthlyCreditsLimit: creditsToGrant,
+      apiRequestsLimit: apiLimit,
+      apiRequestsUsed: 0,
+      subscriptionExpiresAt: expiresAt,
+      lastCreditResetAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  });
+
+  await db.collection("users").doc(uid).collection("notifications").add({
+    userId: uid,
+    title: "Subscription Activated",
+    body: `Payment verified! ${order.planName} is now active with ${order.creditsToGrant} credits.`,
+    category: "subscription",
+    read: false,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+}
 
 app.post("/api/payments/create", requireFirebaseAuth, async (req: AuthedRequest, res) => {
   const uid = req.firebaseUser!.uid;
@@ -499,12 +548,11 @@ app.post("/api/payments/create", requireFirebaseAuth, async (req: AuthedRequest,
     return;
   }
 
-  const planSnap = await db.collection("plans").doc(planId).get();
-  if (!planSnap.exists) {
+  const plan = await resolvePlan(planId);
+  if (!plan) {
     res.status(404).json({ error: "Plan not found" });
     return;
   }
-  const plan = planSnap.data()!;
   if (plan.enabled === false) {
     res.status(400).json({ error: "Selected plan is currently disabled" });
     return;
@@ -523,30 +571,41 @@ app.post("/api/payments/create", requireFirebaseAuth, async (req: AuthedRequest,
       },
       body: JSON.stringify({
         amount: amountInr,
-        order_id: internalOrderId,
-        provider,
+        payment_provider: provider,
+        client_order_id: internalOrderId,
         customer_email: req.firebaseUser?.email || "",
         customer_name: req.firebaseUser?.name || "AhxanAI User",
+        expiry_minutes: 15,
       }),
     });
 
     const payzapiBody = (await payzapiRes.json()) as {
+      ok?: boolean;
       order_id?: string;
+      amount?: number;
+      payable_amount?: number;
+      upi_link?: string;
       payment_url?: string;
       checkout_url?: string;
+      qr_data?: string;
+      expires_at?: string;
       message?: string;
+      error?: string;
     };
 
-    if (!payzapiRes.ok) {
-      res.status(502).json({ error: payzapiBody.message || "PayZapi order creation failed" });
+    if (!payzapiRes.ok || payzapiBody.ok === false) {
+      res
+        .status(502)
+        .json({ error: payzapiBody.message || payzapiBody.error || "PayZapi order creation failed" });
       return;
     }
 
     const payzapiOrderId = String(payzapiBody.order_id || internalOrderId);
+    const payzapiOrigin = PAYZAPI_BASE_URL.replace(/\/api\/v1$/, "");
     const checkoutUrl =
       payzapiBody.payment_url ||
       payzapiBody.checkout_url ||
-      `${PAYZAPI_BASE_URL}/pay/${encodeURIComponent(payzapiOrderId)}`;
+      `${payzapiOrigin}/pay/${encodeURIComponent(payzapiOrderId)}`;
 
     await db
       .collection("users")
@@ -580,6 +639,10 @@ app.post("/api/payments/create", requireFirebaseAuth, async (req: AuthedRequest,
       orderId: internalOrderId,
       payzapiOrderId,
       checkoutUrl,
+      upiLink: payzapiBody.upi_link || "",
+      qrData: payzapiBody.qr_data || "",
+      payableAmount: Number(payzapiBody.payable_amount ?? payzapiBody.amount ?? amountInr),
+      expiresAt: payzapiBody.expires_at || "",
       amountInr,
       provider,
       status: "pending",
@@ -631,15 +694,19 @@ app.get("/api/payments/check", requireFirebaseAuth, async (req: AuthedRequest, r
       order_id?: string;
       status?: string;
       amount?: number | string;
+      payable_amount?: number | string;
       message?: string;
+      error?: string;
     };
     if (!checkRes.ok) {
-      res.status(502).json({ error: checkBody.message || "PayZapi status check failed" });
+      res
+        .status(502)
+        .json({ error: checkBody.message || checkBody.error || "PayZapi status check failed" });
       return;
     }
 
     const remoteOrderId = String(checkBody.order_id || "");
-    const remoteAmount = Number(checkBody.amount ?? 0);
+    const remoteAmount = Number(checkBody.payable_amount ?? checkBody.amount ?? 0);
     const rawStatus = String(checkBody.status || "pending").toLowerCase();
 
     if (remoteOrderId && remoteOrderId !== String(order.payzapiOrderId)) {
@@ -648,8 +715,8 @@ app.get("/api/payments/check", requireFirebaseAuth, async (req: AuthedRequest, r
     }
 
     let normalizedStatus: "successful" | "pending" | "failed" | "expired" = "pending";
-    if (["success", "successful", "paid", "completed"].includes(rawStatus)) {
-      if (remoteAmount < Number(order.amountInr)) {
+    if (["success", "successful", "paid", "completed", "verified"].includes(rawStatus)) {
+      if (remoteAmount > 0 && remoteAmount + 1 < Number(order.amountInr)) {
         res.status(400).json({ error: "Verified payment amount is less than plan price" });
         return;
       }
@@ -661,41 +728,7 @@ app.get("/api/payments/check", requireFirebaseAuth, async (req: AuthedRequest, r
     }
 
     if (normalizedStatus === "successful") {
-      await db.runTransaction(async (tx) => {
-        const freshOrder = await tx.get(orderRef);
-        if (!freshOrder.exists || freshOrder.data()?.status === "successful") {
-          return; // Duplicate activation guard
-        }
-        const planSnap = await tx.get(db.collection("plans").doc(String(order.planId)));
-        const plan = planSnap.data();
-        const creditsToGrant = Number(plan?.creditsPerMonth ?? order.creditsToGrant ?? 0);
-        const apiLimit = Number(plan?.apiRequestsPerMonth ?? 1000);
-        const expiresAt = Timestamp.fromDate(new Date(Date.now() + 30 * 24 * 60 * 60 * 1000));
-
-        tx.update(orderRef, {
-          status: "successful",
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-        tx.update(db.collection("users").doc(uid), {
-          planId: String(order.planId),
-          creditsBalance: FieldValue.increment(creditsToGrant),
-          monthlyCreditsLimit: creditsToGrant,
-          apiRequestsLimit: apiLimit,
-          apiRequestsUsed: 0,
-          subscriptionExpiresAt: expiresAt,
-          lastCreditResetAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-      });
-
-      await db.collection("users").doc(uid).collection("notifications").add({
-        userId: uid,
-        title: "Subscription Activated",
-        body: `Payment verified! ${order.planName} is now active with ${order.creditsToGrant} credits.`,
-        category: "subscription",
-        read: false,
-        createdAt: FieldValue.serverTimestamp(),
-      });
+      await activatePaidOrder(uid, orderRef, order);
     } else {
       await orderRef.update({
         status: normalizedStatus,
@@ -712,6 +745,85 @@ app.get("/api/payments/check", requireFirebaseAuth, async (req: AuthedRequest, r
     });
   } catch (err) {
     res.status(502).json({ error: err instanceof Error ? err.message : "PayZapi check error" });
+  }
+});
+
+app.post("/api/payments/verify", requireFirebaseAuth, async (req: AuthedRequest, res) => {
+  const uid = req.firebaseUser!.uid;
+  const orderId = typeof req.body?.orderId === "string" ? req.body.orderId.trim() : "";
+  const utr = typeof req.body?.utr === "string" ? req.body.utr.trim() : "";
+
+  if (!orderId || !utr) {
+    res.status(400).json({ error: "orderId and utr are required" });
+    return;
+  }
+  if (!PAYZAPI_API_KEY || PAYZAPI_API_KEY === "YOUR_NEW_API_KEY") {
+    res.status(503).json({ error: "PAYZAPI_API_KEY is not configured on backend" });
+    return;
+  }
+
+  const orderRef = db.collection("users").doc(uid).collection("orders").doc(orderId);
+  const orderSnap = await orderRef.get();
+  if (!orderSnap.exists) {
+    res.status(404).json({ error: "Order not found" });
+    return;
+  }
+  const order = orderSnap.data()!;
+  if (order.status === "successful") {
+    res.json({
+      orderId,
+      payzapiOrderId: order.payzapiOrderId,
+      status: "successful",
+      amountInr: order.amountInr,
+      planId: order.planId,
+      alreadyActivated: true,
+    });
+    return;
+  }
+
+  try {
+    const verifyRes = await fetch(`${PAYZAPI_BASE_URL}/verify`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": PAYZAPI_API_KEY,
+      },
+      body: JSON.stringify({
+        order_id: String(order.payzapiOrderId),
+        utr,
+      }),
+    });
+    const verifyBody = (await verifyRes.json()) as {
+      ok?: boolean;
+      status?: string;
+      message?: string;
+      error?: string;
+    };
+    if (!verifyRes.ok) {
+      res
+        .status(502)
+        .json({ error: verifyBody.message || verifyBody.error || "PayZapi UTR verification failed" });
+      return;
+    }
+
+    const rawStatus = String(verifyBody.status || (verifyBody.ok ? "completed" : "pending")).toLowerCase();
+    const isPaid = ["success", "successful", "paid", "completed", "verified"].includes(rawStatus);
+    const normalizedStatus: "successful" | "pending" = isPaid ? "successful" : "pending";
+
+    if (normalizedStatus === "successful") {
+      await activatePaidOrder(uid, orderRef, order);
+    }
+
+    res.json({
+      orderId,
+      payzapiOrderId: order.payzapiOrderId,
+      status: normalizedStatus,
+      amountInr: order.amountInr,
+      planId: order.planId,
+      message: verifyBody.message || "",
+    });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : "PayZapi UTR verify error" });
   }
 });
 

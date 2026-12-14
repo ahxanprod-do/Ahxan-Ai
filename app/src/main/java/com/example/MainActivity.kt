@@ -249,6 +249,7 @@ private fun AuthenticatedWorkspace(
     val orders by billingVm.orders.collectAsStateWithLifecycle()
     val plans by billingVm.plans.collectAsStateWithLifecycle()
     val activeCheckout by billingVm.activeCheckout.collectAsStateWithLifecycle()
+    val healthState by billingVm.healthState.collectAsStateWithLifecycle()
     val isBillingBusy by billingVm.isBusy.collectAsStateWithLifecycle()
     val billingFeedback by billingVm.feedback.collectAsStateWithLifecycle()
 
@@ -393,14 +394,21 @@ private fun AuthenticatedWorkspace(
                             plans = plans,
                             orders = orders,
                             activeCheckout = activeCheckout,
+                            healthState = healthState,
+                            backendUrl = backendUrl,
                             isBusy = isBillingBusy,
                             feedback = billingFeedback,
                             onClearFeedback = { billingVm.clearFeedback() },
-                            onStartCheckout = { planId, provider, onUrl ->
-                                billingVm.startPayzapiCheckout(backendUrl, planId, provider, onUrl)
+                            onCheckHealth = { billingVm.checkBackendHealth(backendUrl) },
+                            onSaveBackendUrl = { url -> sessionVm.setBackendUrl(url) },
+                            onStartCheckout = { planId, provider ->
+                                billingVm.startPayzapiCheckout(backendUrl, planId, provider)
                             },
                             onCheckStatus = { orderId ->
                                 billingVm.checkOrderStatus(backendUrl, orderId)
+                            },
+                            onVerifyUtr = { orderId, utr ->
+                                billingVm.verifyOrderUtr(backendUrl, orderId, utr)
                             },
                             onBack = { overlayRoute = OverlayRoute.NONE }
                         )
@@ -492,6 +500,7 @@ private fun AuthenticatedWorkspace(
                                     userProfile = userProfile,
                                     models = models,
                                     backendUrl = backendUrl,
+                                    onSaveBackendUrl = { url -> sessionVm.setBackendUrl(url) },
                                     onOpenPlans = { overlayRoute = OverlayRoute.PLANS_PAYZAPI }
                                 )
                             }

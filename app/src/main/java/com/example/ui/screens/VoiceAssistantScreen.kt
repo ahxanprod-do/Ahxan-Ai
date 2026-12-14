@@ -1,9 +1,12 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -34,31 +37,42 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,10 +92,24 @@ import com.example.R
 import com.example.ui.components.GlassBadge
 import com.example.ui.components.GlassCard
 import com.example.ui.theme.CyanPulse
+import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.VioletAurora
 import com.example.ui.viewmodel.VoiceStage
 import com.example.ui.viewmodel.VoiceViewModel
 import java.util.Locale
+
+private fun mapSpeechError(errorCode: Int): String = when (errorCode) {
+    SpeechRecognizer.ERROR_AUDIO -> "Microphone audio capture error. Check mic hardware."
+    SpeechRecognizer.ERROR_CLIENT -> "Speech client busy or unavailable. Try System Mic or type below."
+    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required."
+    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+        "Speech recognition network error. Check connection or type below."
+    SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Tap Mic to speak again or type below."
+    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy. Wait a moment and retry."
+    SpeechRecognizer.ERROR_SERVER -> "Speech recognition server error. Try System Mic or type below."
+    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected. Tap Mic and speak clearly."
+    else -> "Speech recognition unavailable (code $errorCode). Type your prompt below."
+}
 
 @Composable
 fun VoiceAssistantScreen(
@@ -91,76 +119,174 @@ fun VoiceAssistantScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val stage by viewModel.stage.collectAsStateWithLifecycle()
     val turns by viewModel.turns.collectAsStateWithLifecycle()
     val isMuted by viewModel.isMuted.collectAsStateWithLifecycle()
     val speechRate by viewModel.speechRate.collectAsStateWithLifecycle()
     val speechPitch by viewModel.speechPitch.collectAsStateWithLifecycle()
+    val speechLanguage by viewModel.speechLanguage.collectAsStateWithLifecycle()
     val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
+
+    val currentStage by rememberUpdatedState(stage)
+    val currentModel by rememberUpdatedState(preferredModelId)
+    val currentLanguage by rememberUpdatedState(speechLanguage)
 
     var showSettings by remember { mutableStateOf(false) }
     var partialTranscript by remember { mutableStateOf("") }
     var permissionDenied by remember { mutableStateOf(false) }
+    var ttsReady by remember { mutableStateOf(false) }
+    var typedQuery by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    val languages = remember {
+        listOf(
+            "en-US" to "English (US)",
+            "en-IN" to "English (IN)",
+            "hi-IN" to "Hindi / Hinglish",
+            "ur-PK" to "Urdu"
+        )
+    }
+
+    val quickPrompts = remember {
+        listOf(
+            "Give me 3 productivity tips",
+            "Hindi me hello aur aaj ka motivation bolo",
+            "Explain API keys simply"
+        )
+    }
 
     val tts = remember(context) {
         var instance: TextToSpeech? = null
         instance = TextToSpeech(context.applicationContext) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                instance?.language = Locale.getDefault()
+            mainHandler.post {
+                if (status == TextToSpeech.SUCCESS) {
+                    ttsReady = true
+                    val targetLocale = Locale.forLanguageTag(currentLanguage)
+                    val res = instance?.setLanguage(targetLocale)
+                    if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        instance?.language = Locale.US
+                    }
+                } else {
+                    ttsReady = false
+                }
             }
         }
         instance
     }
 
+    LaunchedEffect(speechLanguage, ttsReady) {
+        if (ttsReady) {
+            val res = tts.setLanguage(Locale.forLanguageTag(speechLanguage))
+            if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                tts.language = Locale.US
+            }
+        }
+    }
+
+    LaunchedEffect(turns.size) {
+        if (turns.isNotEmpty()) {
+            listState.animateScrollToItem(turns.lastIndex)
+        }
+    }
+
     DisposableEffect(tts) {
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
-                viewModel.setStage(VoiceStage.SPEAKING)
+                mainHandler.post { viewModel.setStage(VoiceStage.SPEAKING) }
             }
 
             override fun onDone(utteranceId: String?) {
-                viewModel.setStage(VoiceStage.IDLE)
+                mainHandler.post { viewModel.setStage(VoiceStage.IDLE) }
             }
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                viewModel.setStage(VoiceStage.IDLE)
+                mainHandler.post { viewModel.setStage(VoiceStage.IDLE) }
             }
         })
         onDispose {
-            tts.stop()
-            tts.shutdown()
+            runCatching { tts.stop() }
+            runCatching { tts.shutdown() }
         }
     }
 
     fun speakReply(text: String) {
-        if (isMuted || text.isBlank()) {
+        if (isMuted || text.isBlank() || !ttsReady) {
             viewModel.setStage(VoiceStage.IDLE)
             return
         }
         tts.setSpeechRate(speechRate)
         tts.setPitch(speechPitch)
         val params = Bundle()
-        tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, "ahxan_voice_${System.currentTimeMillis()}")
+        val result = tts.speak(
+            text,
+            TextToSpeech.QUEUE_FLUSH,
+            params,
+            "ahxan_voice_${System.currentTimeMillis()}"
+        )
+        if (result == TextToSpeech.ERROR) {
+            viewModel.setStage(VoiceStage.IDLE)
+            viewModel.reportError("Text-to-Speech engine could not play audio on this device.")
+        }
     }
 
     val speechRecognizer = remember(context) {
         if (SpeechRecognizer.isRecognitionAvailable(context)) {
-            SpeechRecognizer.createSpeechRecognizer(context)
-        } else null
+            runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+        } else {
+            null
+        }
+    }
+
+    val systemVoiceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { activityResult ->
+        if (activityResult.resultCode == Activity.RESULT_OK) {
+            val spoken = activityResult.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                .orEmpty()
+            if (spoken.isNotBlank()) {
+                viewModel.processSpokenQuery(spoken, currentModel) { reply ->
+                    speakReply(reply)
+                }
+            } else {
+                viewModel.setStage(VoiceStage.IDLE)
+            }
+        } else {
+            viewModel.setStage(VoiceStage.IDLE)
+        }
+    }
+
+    fun launchSystemVoiceDialog() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, currentLanguage)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to AhxanAI Voice Core")
+        }
+        runCatching {
+            tts.stop()
+            systemVoiceLauncher.launch(intent)
+        }.onFailure {
+            viewModel.setStage(VoiceStage.IDLE)
+            viewModel.reportError("No speech recognition app installed on this device. Use the text input below to talk with Voice AI.")
+        }
     }
 
     DisposableEffect(speechRecognizer) {
         speechRecognizer?.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                viewModel.clearError()
                 viewModel.setStage(VoiceStage.LISTENING)
             }
 
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
+
             override fun onEndOfSpeech() {
-                if (stage == VoiceStage.LISTENING) {
+                if (currentStage == VoiceStage.LISTENING) {
                     viewModel.setStage(VoiceStage.THINKING)
                 }
             }
@@ -168,6 +294,7 @@ fun VoiceAssistantScreen(
             override fun onError(error: Int) {
                 partialTranscript = ""
                 viewModel.setStage(VoiceStage.IDLE)
+                viewModel.reportError(mapSpeechError(error))
             }
 
             override fun onResults(results: Bundle?) {
@@ -177,7 +304,7 @@ fun VoiceAssistantScreen(
                     .orEmpty()
                 partialTranscript = ""
                 if (spoken.isNotBlank()) {
-                    viewModel.processSpokenQuery(spoken, preferredModelId) { reply ->
+                    viewModel.processSpokenQuery(spoken, currentModel) { reply ->
                         speakReply(reply)
                     }
                 } else {
@@ -195,24 +322,32 @@ fun VoiceAssistantScreen(
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
         onDispose {
-            speechRecognizer?.destroy()
+            runCatching { speechRecognizer?.destroy() }
         }
     }
 
     fun startListeningInternal() {
+        viewModel.clearError()
         val sr = speechRecognizer
         if (sr == null) {
-            viewModel.setStage(VoiceStage.IDLE)
+            launchSystemVoiceDialog()
             return
         }
-        tts.stop()
+        runCatching { tts.stop() }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, currentLanguage)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
         }
-        viewModel.setStage(VoiceStage.LISTENING)
-        sr.startListening(intent)
+        runCatching {
+            sr.cancel()
+            viewModel.setStage(VoiceStage.LISTENING)
+            sr.startListening(intent)
+        }.onFailure {
+            viewModel.setStage(VoiceStage.IDLE)
+            launchSystemVoiceDialog()
+        }
     }
 
     val audioPermLauncher = rememberLauncherForActivityResult(
@@ -281,16 +416,31 @@ fun VoiceAssistantScreen(
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 820.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(languages, key = { it.first }) { (tag, label) ->
+                FilterChip(
+                    selected = speechLanguage == tag,
+                    onClick = { viewModel.setSpeechLanguage(tag) },
+                    label = { Text(label) }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
 
         // Animated Voice Orb
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.size(196.dp)
+            modifier = Modifier.size(164.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(180.dp)
+                    .size(152.dp)
                     .scale(orbScale)
                     .clip(CircleShape)
                     .border(
@@ -304,7 +454,7 @@ fun VoiceAssistantScreen(
                 contentDescription = "Voice assistant orb",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .size(156.dp)
+                    .size(132.dp)
                     .scale(if (stage == VoiceStage.SPEAKING || stage == VoiceStage.LISTENING) orbScale else 1f)
                     .clip(CircleShape)
             )
@@ -319,14 +469,14 @@ fun VoiceAssistantScreen(
             },
             color = when (stage) {
                 VoiceStage.IDLE -> CyanPulse
-                VoiceStage.LISTENING -> Color(0xFF10B981)
+                VoiceStage.LISTENING -> EmeraldSuccess
                 VoiceStage.THINKING -> VioletAurora
                 VoiceStage.SPEAKING -> Color(0xFF6366F1)
             }
         )
 
         if (partialTranscript.isNotBlank()) {
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             Text(
                 text = "\"$partialTranscript\"",
                 style = MaterialTheme.typography.bodyMedium,
@@ -335,37 +485,59 @@ fun VoiceAssistantScreen(
         }
 
         if (permissionDenied) {
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             Text(
-                text = "Microphone permission is required for voice input.",
+                text = "Microphone permission denied. Grant permission or type your prompt below.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error
             )
         }
 
         if (errorMessage != null) {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = errorMessage.orEmpty(),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error
-            )
+            Spacer(Modifier.height(6.dp))
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 820.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = errorMessage.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = { viewModel.clearError() }, modifier = Modifier.size(30.dp)) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Dismiss error",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(10.dp))
 
         // Voice Controls Row
         Row(
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(
                 onClick = {
                     viewModel.toggleMute()
-                    if (!isMuted) tts.stop()
+                    if (!isMuted) runCatching { tts.stop() }
                 },
                 modifier = Modifier
-                    .size(52.dp)
+                    .size(50.dp)
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.surfaceVariant)
                     .testTag("voice_mute_button")
@@ -379,9 +551,9 @@ fun VoiceAssistantScreen(
             Surface(
                 onClick = {
                     when (stage) {
-                        VoiceStage.LISTENING -> speechRecognizer?.stopListening()
+                        VoiceStage.LISTENING -> runCatching { speechRecognizer?.stopListening() }
                         VoiceStage.SPEAKING -> {
-                            tts.stop()
+                            runCatching { tts.stop() }
                             viewModel.setStage(VoiceStage.IDLE)
                         }
                         VoiceStage.THINKING -> Unit
@@ -403,7 +575,7 @@ fun VoiceAssistantScreen(
                 },
                 border = BorderStroke(2.dp, Color.White.copy(alpha = 0.45f)),
                 modifier = Modifier
-                    .size(76.dp)
+                    .size(72.dp)
                     .testTag("voice_mic_button")
             ) {
                 Box(contentAlignment = Alignment.Center) {
@@ -415,7 +587,7 @@ fun VoiceAssistantScreen(
                         },
                         contentDescription = "Microphone control",
                         tint = Color.White,
-                        modifier = Modifier.size(34.dp)
+                        modifier = Modifier.size(32.dp)
                     )
                 }
             }
@@ -426,43 +598,69 @@ fun VoiceAssistantScreen(
                     if (!lastReply.isNullOrBlank()) speakReply(lastReply)
                 },
                 modifier = Modifier
-                    .size(52.dp)
+                    .size(50.dp)
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.surfaceVariant)
                     .testTag("voice_replay_button")
             ) {
                 Icon(Icons.Rounded.Replay, contentDescription = "Replay last response")
             }
+
+            OutlinedButton(
+                onClick = { launchSystemVoiceDialog() },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("voice_system_dialog_button")
+            ) {
+                Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("System Mic")
+            }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(10.dp))
 
         // Voice conversation transcript
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .widthIn(max = 820.dp),
-            contentPadding = PaddingValues(bottom = 20.dp),
+            contentPadding = PaddingValues(bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (turns.isEmpty()) {
                 item {
                     GlassCard(modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = "Tap the microphone and speak naturally.",
+                            text = "Speak naturally or tap a quick prompt",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = if (speechRecognizer == null) {
-                                "Speech recognition service is unavailable on this device image; Text-to-Speech and Chat remain active."
+                                "Inline SpeechRecognizer isn't active on this ROM/emulator. Use 'System Mic' or type below — Gemini will answer & speak back via TTS (${if (ttsReady) "TTS ready" else "initializing TTS"})."
                             } else {
-                                "Your voice is transcribed on-device, answered by Gemini, and spoken back aloud."
+                                "Tap the orb mic to speak, switch language chips above, or type below to hear Gemini speak back."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        Spacer(Modifier.height(10.dp))
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(quickPrompts) { sample ->
+                                AssistChip(
+                                    onClick = {
+                                        viewModel.processSpokenQuery(sample, currentModel) { reply ->
+                                            speakReply(reply)
+                                        }
+                                    },
+                                    label = { Text(sample) }
+                                )
+                            }
+                        }
                     }
                 }
             } else {
@@ -480,6 +678,49 @@ fun VoiceAssistantScreen(
                         Spacer(Modifier.height(4.dp))
                         Text(text = turn.text, style = MaterialTheme.typography.bodyMedium)
                     }
+                }
+            }
+        }
+
+        // Inline Text-to-Voice Fallback Bar (works everywhere, even without physical mic)
+        GlassCard(
+            contentPadding = 8.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 820.dp)
+                .padding(bottom = 8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = typedQuery,
+                    onValueChange = { typedQuery = it },
+                    placeholder = { Text("Or type a prompt to hear Voice AI...") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("voice_text_input")
+                )
+                Spacer(Modifier.width(6.dp))
+                IconButton(
+                    onClick = {
+                        val query = typedQuery
+                        typedQuery = ""
+                        viewModel.processSpokenQuery(query, currentModel) { reply ->
+                            speakReply(reply)
+                        }
+                    },
+                    enabled = typedQuery.isNotBlank() && stage != VoiceStage.THINKING,
+                    modifier = Modifier.testTag("voice_text_send_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Send,
+                        contentDescription = "Send to Voice AI",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
                 }
             }
         }

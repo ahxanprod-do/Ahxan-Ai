@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -41,6 +42,7 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -60,9 +62,12 @@ import com.example.ui.components.GlassCard
 import com.example.ui.components.GradientPrimaryButton
 import com.example.ui.components.copyTextToClipboard
 import com.example.ui.theme.CyanPulse
+import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalGlassPalette
+import com.example.ui.theme.RoseError
 import com.example.ui.theme.VioletAurora
+import com.example.ui.viewmodel.BackendHealthUiState
 import com.example.ui.viewmodel.DeveloperBillingViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -72,6 +77,7 @@ fun DeveloperScreen(
     userProfile: UserProfile?,
     models: List<AiModelConfig>,
     backendUrl: String,
+    onSaveBackendUrl: (String) -> Unit,
     onOpenPlans: () -> Unit
 ) {
     val context = LocalContext.current
@@ -81,11 +87,14 @@ fun DeveloperScreen(
     val plans by viewModel.plans.collectAsStateWithLifecycle()
     val oneTimeKey by viewModel.oneTimeGeneratedKey.collectAsStateWithLifecycle()
     val playgroundResult by viewModel.playgroundResult.collectAsStateWithLifecycle()
+    val healthState by viewModel.healthState.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val feedback by viewModel.feedback.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var showCreateKeyDialog by remember { mutableStateOf(false) }
+    var showUrlDialog by remember { mutableStateOf(false) }
+    var urlDraft by remember(backendUrl) { mutableStateOf(backendUrl) }
     var newKeyName by remember { mutableStateOf("") }
 
     var playgroundKey by remember { mutableStateOf("") }
@@ -93,6 +102,10 @@ fun DeveloperScreen(
     var selectedModel by remember { mutableStateOf("gemini-4-hydrogen") }
     var playgroundPrompt by remember { mutableStateOf("Explain liquid glass UI in 2 sentences.") }
     var codeLangTab by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(backendUrl) {
+        viewModel.checkBackendHealth(backendUrl)
+    }
 
     val currentPlan = plans.firstOrNull { it.id == (userProfile?.planId ?: "free") }
     val maxKeys = currentPlan?.maxApiKeys ?: 1L
@@ -124,7 +137,7 @@ fun DeveloperScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("AhxanAI Developer API", style = MaterialTheme.typography.headlineMedium)
                         Text(
                             text = "Gateway: $backendUrl",
@@ -139,6 +152,63 @@ fun DeveloperScreen(
                         Icon(Icons.Rounded.WorkspacePremium, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Billing")
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                GlassCard(
+                    borderHighlight = healthState is BackendHealthUiState.Online,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            val badgeText = when (val st = healthState) {
+                                is BackendHealthUiState.Unknown -> "NOT TESTED"
+                                is BackendHealthUiState.Checking -> "CHECKING..."
+                                is BackendHealthUiState.Online -> "API ONLINE • ${st.health.latencyMs}ms"
+                                is BackendHealthUiState.Offline -> "API OFFLINE"
+                            }
+                            val badgeColor = when (healthState) {
+                                is BackendHealthUiState.Online -> EmeraldSuccess
+                                is BackendHealthUiState.Offline -> RoseError
+                                else -> CyanPulse
+                            }
+                            GlassBadge(label = badgeText, color = badgeColor)
+                            Spacer(Modifier.height(6.dp))
+                            val detail = when (val st = healthState) {
+                                is BackendHealthUiState.Online ->
+                                    "PayZapi: ${if (st.health.payzapiConfigured) "Ready" else "Missing PAYZAPI_API_KEY"} • Developer AI: ${if (st.health.upstreamAiConfigured) "Ready" else "Missing GEMINI_API_KEY"}"
+                                is BackendHealthUiState.Offline ->
+                                    "${st.message}. Tap Edit URL to enter your deployed HTTPS backend URL."
+                                is BackendHealthUiState.Checking ->
+                                    "Pinging $backendUrl/health..."
+                                is BackendHealthUiState.Unknown ->
+                                    "Tap Test API to verify gateway health."
+                            }
+                            Text(
+                                text = detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TextButton(onClick = {
+                                urlDraft = backendUrl
+                                showUrlDialog = true
+                            }) {
+                                Text("Edit URL")
+                            }
+                            IconButton(
+                                onClick = { viewModel.checkBackendHealth(backendUrl) },
+                                modifier = Modifier.testTag("dev_test_health_button")
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "Test API health")
+                            }
+                        }
                     }
                 }
 
@@ -559,6 +629,44 @@ print(r.json())"""
                     playgroundKey = oneTimeKey!!.rawKey
                     viewModel.dismissOneTimeKey()
                 }) { Text("Copy & Close") }
+            }
+        )
+    }
+
+    if (showUrlDialog) {
+        AlertDialog(
+            onDismissRequest = { showUrlDialog = false },
+            title = { Text("Backend Gateway URL") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Enter your deployed HTTPS backend URL (e.g. Render or Cloud Run URL) for API Playground and PayZapi.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = urlDraft,
+                        onValueChange = { urlDraft = it },
+                        label = { Text("https://your-backend.onrender.com") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dev_backend_url_input")
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showUrlDialog = false
+                        onSaveBackendUrl(urlDraft)
+                        viewModel.checkBackendHealth(urlDraft)
+                    },
+                    modifier = Modifier.testTag("dev_save_backend_url_button")
+                ) { Text("Save & Test") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUrlDialog = false }) { Text("Cancel") }
             }
         )
     }

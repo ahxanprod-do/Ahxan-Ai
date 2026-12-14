@@ -48,6 +48,9 @@ class VoiceViewModel(
     private val _speechPitch = MutableStateFlow(1.0f)
     val speechPitch: StateFlow<Float> = _speechPitch.asStateFlow()
 
+    private val _speechLanguage = MutableStateFlow("en-US")
+    val speechLanguage: StateFlow<String> = _speechLanguage.asStateFlow()
+
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
@@ -64,12 +67,21 @@ class VoiceViewModel(
         _speechPitch.value = pitch.coerceIn(0.6f, 1.8f)
     }
 
+    fun setSpeechLanguage(languageTag: String) {
+        _speechLanguage.value = languageTag
+    }
+
+    fun reportError(message: String) {
+        _errorMessage.value = message
+    }
+
     fun clearError() {
         _errorMessage.value = null
     }
 
     fun clearHistory() {
         _turns.value = emptyList()
+        _errorMessage.value = null
     }
 
     fun processSpokenQuery(
@@ -82,28 +94,40 @@ class VoiceViewModel(
             _stage.value = VoiceStage.IDLE
             return
         }
+        if (_stage.value == VoiceStage.THINKING) return
 
         viewModelScope.launch {
             _errorMessage.value = null
             _stage.value = VoiceStage.THINKING
-            val userTurn = VoiceTurn(System.currentTimeMillis(), "You", clean)
-            val historySnapshot = _turns.value.takeLast(10).map {
-                (if (it.speaker == "You") "user" else "model") to it.text
-            }
-            _turns.value = _turns.value + userTurn
 
             try {
-                val creditRes = firestoreRepo.consumeCredits(2L)
-                if (creditRes.isFailure) {
-                    _errorMessage.value = creditRes.exceptionOrNull()?.localizedMessage
+                val creditCheck = firestoreRepo.hasEnoughCredits(2L)
+                if (creditCheck.isFailure) {
+                    _errorMessage.value = creditCheck.exceptionOrNull()?.localizedMessage
                         ?: "Insufficient credits"
                     _stage.value = VoiceStage.IDLE
                     return@launch
                 }
 
+                val historySnapshot = _turns.value
+                    .dropLastWhile { it.speaker == "You" }
+                    .takeLast(10)
+                    .map { (if (it.speaker == "You") "user" else "model") to it.text }
+
+                val userTurn = VoiceTurn(System.currentTimeMillis(), "You", clean)
+                _turns.value = _turns.value + userTurn
+
                 val reply = aiRepo.generateVoiceResponse(modelId, historySnapshot, clean)
                 if (reply.isBlank()) {
-                    _errorMessage.value = "Voice model returned an empty reply."
+                    _errorMessage.value = "Voice model returned an empty reply. Try again."
+                    _stage.value = VoiceStage.IDLE
+                    return@launch
+                }
+
+                val deductRes = firestoreRepo.consumeCredits(2L)
+                if (deductRes.isFailure) {
+                    _errorMessage.value = deductRes.exceptionOrNull()?.localizedMessage
+                        ?: "Credit verification failed."
                     _stage.value = VoiceStage.IDLE
                     return@launch
                 }
@@ -112,7 +136,7 @@ class VoiceViewModel(
                 onReplyReady(reply)
             } catch (e: TimeoutCancellationException) {
                 Log.e("VoiceVM", "Voice AI timed out", e)
-                _errorMessage.value = "Voice response timed out."
+                _errorMessage.value = "Voice response timed out. Please try again."
                 _stage.value = VoiceStage.IDLE
             } catch (e: CancellationException) {
                 throw e

@@ -252,6 +252,26 @@ class FirestoreRepository(
         }
     }
 
+    suspend fun hasEnoughCredits(cost: Long): Result<Boolean> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
+        val path = "users/$uid"
+        return try {
+            val safeCost = cost.coerceIn(0L, 50L)
+            val snap = userRef(uid).get().await()
+            val current = snap.getLong("creditsBalance") ?: 0L
+            if (current < safeCost) {
+                Result.failure(IllegalStateException("Insufficient credits ($current remaining, $safeCost required). Upgrade plan to continue."))
+            } else {
+                Result.success(true)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun consumeCredits(cost: Long): Result<Long> {
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
         val path = "users/$uid"

@@ -117,6 +117,30 @@ class AiLogicRepository {
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
 
+    private fun normalizeChatHistory(historyPairs: List<Pair<String, String>>): List<Content> {
+        val merged = mutableListOf<Pair<String, StringBuilder>>()
+        for ((rawRole, rawText) in historyPairs) {
+            val trimmed = rawText.trim()
+            if (trimmed.isBlank()) continue
+            val role = if (rawRole == "model") "model" else "user"
+            val last = merged.lastOrNull()
+            if (last != null && last.first == role) {
+                last.second.append("\n").append(trimmed)
+            } else {
+                merged.add(role to StringBuilder(trimmed))
+            }
+        }
+        while (merged.isNotEmpty() && merged.first().first != "user") {
+            merged.removeAt(0)
+        }
+        while (merged.isNotEmpty() && merged.last().first != "model") {
+            merged.removeAt(merged.lastIndex)
+        }
+        return merged.map { (role, sb) ->
+            content(role = role) { text(sb.toString()) }
+        }
+    }
+
     fun streamChatReply(
         modelId: String,
         historyPairs: List<Pair<String, String>>,
@@ -124,9 +148,7 @@ class AiLogicRepository {
         attachedBitmap: Bitmap? = null,
         systemPrompt: String = "You are AhxanAI Lab, a helpful, concise, high-precision AI assistant. Format code in Markdown fenced blocks."
     ): Flow<String> = flow {
-        val historyContent: List<Content> = historyPairs.map { (role, text) ->
-            content(role = if (role == "model") "model" else "user") { text(text) }
-        }
+        val historyContent = normalizeChatHistory(historyPairs)
         val turnContent = content(role = "user") {
             if (attachedBitmap != null) image(attachedBitmap)
             if (userMessage.isNotBlank()) text(userMessage)
@@ -174,9 +196,7 @@ class AiLogicRepository {
         transcriptHistory: List<Pair<String, String>>,
         spokenText: String
     ): String {
-        val historyContent = transcriptHistory.map { (role, text) ->
-            content(role = if (role == "model") "model" else "user") { text(text) }
-        }
+        val historyContent = normalizeChatHistory(transcriptHistory)
         val sys = "You are AhxanAI Voice Assistant. Respond conversationally, clearly, and concisely in plain spoken prose without markdown symbols or asterisks so text-to-speech reads naturally."
         val response = runWithFallback(modelId, sys) { model ->
             val chat = model.startChat(history = historyContent)

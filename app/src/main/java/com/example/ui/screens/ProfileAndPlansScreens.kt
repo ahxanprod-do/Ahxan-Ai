@@ -1,9 +1,13 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Base64
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteForever
@@ -64,6 +69,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -80,6 +86,7 @@ import com.example.data.network.PayzapiCreateResponse
 import com.example.ui.components.GlassBadge
 import com.example.ui.components.GlassCard
 import com.example.ui.components.GradientPrimaryButton
+import com.example.ui.viewmodel.BackendHealthUiState
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CyanPulse
 import com.example.ui.theme.EmeraldSuccess
@@ -705,17 +712,31 @@ private fun OrderHistoryRow(
     }
 }
 
+private fun decodeQrDataUrl(qrData: String): Bitmap? {
+    if (qrData.isBlank()) return null
+    return runCatching {
+        val pureBase64 = qrData.substringAfter("base64,", qrData)
+        val bytes = Base64.decode(pureBase64, Base64.DEFAULT)
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    }.getOrNull()
+}
+
 @Composable
 fun PlansAndPayzapiScreen(
     userProfile: UserProfile?,
     plans: List<SubscriptionPlan>,
     orders: List<SubscriptionOrder>,
     activeCheckout: PayzapiCreateResponse?,
+    healthState: BackendHealthUiState,
+    backendUrl: String,
     isBusy: Boolean,
     feedback: String?,
     onClearFeedback: () -> Unit,
-    onStartCheckout: (planId: String, provider: String, onUrlReady: (String) -> Unit) -> Unit,
+    onCheckHealth: () -> Unit,
+    onSaveBackendUrl: (String) -> Unit,
+    onStartCheckout: (planId: String, provider: String) -> Unit,
     onCheckStatus: (orderId: String) -> Unit,
+    onVerifyUtr: (orderId: String, utr: String) -> Unit,
     onBack: () -> Unit
 ) {
     BackHandler { onBack() }
@@ -724,6 +745,13 @@ fun PlansAndPayzapiScreen(
     var selectedProvider by remember { mutableStateOf("fampay") }
     var lastCheckedOrderId by remember { mutableStateOf<String?>(null) }
     var showEnterpriseDialog by remember { mutableStateOf(false) }
+    var showUrlDialog by remember { mutableStateOf(false) }
+    var urlDraft by remember(backendUrl) { mutableStateOf(backendUrl) }
+    var utrInput by remember { mutableStateOf("") }
+
+    LaunchedEffect(backendUrl) {
+        onCheckHealth()
+    }
 
     val catalogPlans = remember(plans) {
         plans.filter { it.enabled }.sortedBy { it.sortOrder }.ifEmpty { AhxanCatalog.defaultPlans }
@@ -738,6 +766,7 @@ fun PlansAndPayzapiScreen(
     LaunchedEffect(activeCheckout?.orderId) {
         if (activeCheckout != null) {
             lastCheckedOrderId = activeCheckout.orderId
+            utrInput = ""
         }
     }
 
@@ -783,10 +812,68 @@ fun PlansAndPayzapiScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "Direct backend /check verification • Zero webhooks",
+                        text = "UPI / Crypto via PayZapi • Direct /check & UTR verification",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary
                     )
+                }
+            }
+        }
+
+        // PayZapi Gateway Health & Endpoint Card
+        item {
+            GlassCard(
+                borderHighlight = healthState is BackendHealthUiState.Online,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 840.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        val badgeLabel = when (val st = healthState) {
+                            is BackendHealthUiState.Online ->
+                                if (st.health.payzapiConfigured) "PAYZAPI READY • ${st.health.latencyMs}ms"
+                                else "BACKEND ONLINE (MISSING PAYZAPI KEY)"
+                            is BackendHealthUiState.Offline -> "GATEWAY OFFLINE"
+                            is BackendHealthUiState.Checking -> "CHECKING GATEWAY..."
+                            is BackendHealthUiState.Unknown -> "CHECK GATEWAY"
+                        }
+                        val badgeColor = when (val st = healthState) {
+                            is BackendHealthUiState.Online ->
+                                if (st.health.payzapiConfigured) EmeraldSuccess else AmberWarning
+                            is BackendHealthUiState.Offline -> RoseError
+                            else -> CyanPulse
+                        }
+                        GlassBadge(label = badgeLabel, color = badgeColor)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = when (val st = healthState) {
+                                is BackendHealthUiState.Online -> "Endpoint: $backendUrl"
+                                is BackendHealthUiState.Offline -> "${st.message} ($backendUrl)"
+                                else -> "Endpoint: $backendUrl"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = {
+                            urlDraft = backendUrl
+                            showUrlDialog = true
+                        }) { Text("Edit URL") }
+                        IconButton(
+                            onClick = onCheckHealth,
+                            modifier = Modifier.testTag("plans_test_health_button")
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Test PayZapi Gateway")
+                        }
+                    }
                 }
             }
         }
@@ -816,14 +903,19 @@ fun PlansAndPayzapiScreen(
             }
         }
 
-        // Active Payment Status & Receipt Panel
+        // Active Payment Status, Live QR, UPI Link & Receipt Panel
         if (activeCheckout != null || trackedOrder != null) {
             item {
                 val displayOrderId = activeCheckout?.orderId ?: trackedOrder?.id.orEmpty()
                 val status = trackedOrder?.status ?: activeCheckout?.status ?: "pending"
                 val checkoutUrl = activeCheckout?.checkoutUrl ?: trackedOrder?.checkoutUrl.orEmpty()
+                val upiLink = activeCheckout?.upiLink.orEmpty()
+                val qrBitmap = remember(activeCheckout?.qrData) {
+                    decodeQrDataUrl(activeCheckout?.qrData.orEmpty())
+                }
                 val planLabel = trackedOrder?.planName ?: (trackedOrder?.planId ?: "PRO").uppercase()
                 val amount = activeCheckout?.amountInr ?: trackedOrder?.amountInr ?: 0L
+                val payableAmount = activeCheckout?.payableAmount?.takeIf { it > 0.0 } ?: amount.toDouble()
                 val statusColor = when (status) {
                     "successful" -> EmeraldSuccess
                     "pending" -> AmberWarning
@@ -849,7 +941,7 @@ fun PlansAndPayzapiScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = if (status == "successful") "Payment Receipt" else "Payment Verification",
+                                text = if (status == "successful") "Payment Receipt" else "PayZapi Checkout",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -858,7 +950,7 @@ fun PlansAndPayzapiScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "Order: $displayOrderId • $planLabel • ₹$amount",
+                        text = "Order: $displayOrderId • $planLabel • ₹${if (payableAmount % 1.0 == 0.0) amount.toString() else String.format(Locale.US, "%.2f", payableAmount)}",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = JetBrainsMonoFamily,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -866,16 +958,63 @@ fun PlansAndPayzapiScreen(
                     if (status == "successful") {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "Verified directly via PayZapi /check. ${trackedOrder?.creditsToGrant ?: 0} credits & plan limits are now active on your account.",
+                            text = "Verified directly via PayZapi. ${trackedOrder?.creditsToGrant ?: 0} credits & plan limits are now active on your account.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = EmeraldSuccess
                         )
                     } else {
+                        if (qrBitmap != null && status == "pending") {
+                            Spacer(Modifier.height(12.dp))
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = Color.White,
+                                    modifier = Modifier.padding(4.dp)
+                                ) {
+                                    Image(
+                                        bitmap = qrBitmap.asImageBitmap(),
+                                        contentDescription = "PayZapi UPI QR Code",
+                                        modifier = Modifier
+                                            .size(180.dp)
+                                            .padding(10.dp)
+                                    )
+                                }
+                                Text(
+                                    text = "Scan QR with any UPI app or tap Pay via UPI App below",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
                         Spacer(Modifier.height(10.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
+                            if (upiLink.isNotBlank() && status == "pending") {
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Intent.ACTION_VIEW, Uri.parse(upiLink))
+                                            )
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("payzapi_open_upi_button")
+                                ) {
+                                    Icon(Icons.Rounded.AccountBalanceWallet, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Pay via UPI")
+                                }
+                            }
                             if (checkoutUrl.isNotBlank() && status == "pending") {
                                 OutlinedButton(
                                     onClick = {
@@ -893,18 +1032,50 @@ fun PlansAndPayzapiScreen(
                                 ) {
                                     Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null)
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Open Pay Page")
+                                    Text("Pay Page")
                                 }
                             }
-                            GradientPrimaryButton(
-                                text = if (isBusy) "Checking..." else "Check Payment Status",
-                                icon = Icons.Rounded.Refresh,
-                                enabled = !isBusy && displayOrderId.isNotBlank(),
-                                onClick = { onCheckStatus(displayOrderId) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("payzapi_check_status_button")
-                            )
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+                        GradientPrimaryButton(
+                            text = if (isBusy) "Checking..." else "Check Payment Status",
+                            icon = Icons.Rounded.Refresh,
+                            enabled = !isBusy && displayOrderId.isNotBlank(),
+                            onClick = { onCheckStatus(displayOrderId) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("payzapi_check_status_button")
+                        )
+
+                        if (status == "pending") {
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = utrInput,
+                                    onValueChange = { utrInput = it },
+                                    label = { Text("12-digit UTR / TxHash (Optional)") },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("payzapi_utr_input")
+                                )
+                                OutlinedButton(
+                                    enabled = !isBusy && utrInput.trim().length >= 6,
+                                    onClick = { onVerifyUtr(displayOrderId, utrInput) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .height(54.dp)
+                                        .testTag("payzapi_verify_utr_button")
+                                ) {
+                                    Text("Verify UTR")
+                                }
+                            }
                         }
                     }
                 }
@@ -925,7 +1096,7 @@ fun PlansAndPayzapiScreen(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Choose your preferred UPI / crypto rail before launching PayZapi hosted checkout.",
+                    text = "Choose your preferred UPI / crypto rail before creating a PayZapi order.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1031,18 +1202,10 @@ fun PlansAndPayzapiScreen(
                     }
                     else -> {
                         GradientPrimaryButton(
-                            text = if (isBusy) "Creating Order..." else if (isCurrent) "Renew ${plan.name} (₹${plan.priceInr})" else "Upgrade to ${plan.name} (₹${plan.priceInr})",
+                            text = if (isBusy) "Creating Order..." else if (isCurrent) "Renew ${plan.name} (₹${plan.priceInr})" else "Pay via PayZapi (₹${plan.priceInr})",
                             enabled = !isBusy,
                             onClick = {
-                                onStartCheckout(plan.id, selectedProvider) { url ->
-                                    if (url.isNotBlank()) {
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                            )
-                                        }
-                                    }
-                                }
+                                onStartCheckout(plan.id, selectedProvider)
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1065,6 +1228,40 @@ fun PlansAndPayzapiScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showEnterpriseDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showUrlDialog) {
+        AlertDialog(
+            onDismissRequest = { showUrlDialog = false },
+            title = { Text("PayZapi Backend URL") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Enter your deployed HTTPS backend URL where PAYZAPI_API_KEY is configured.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = urlDraft,
+                        onValueChange = { urlDraft = it },
+                        label = { Text("https://your-backend.onrender.com") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("plans_backend_url_input")
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showUrlDialog = false
+                    onSaveBackendUrl(urlDraft)
+                }) { Text("Save & Test") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUrlDialog = false }) { Text("Cancel") }
             }
         )
     }

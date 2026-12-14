@@ -49,6 +49,9 @@ class ChatViewModel(
     private val _attachedBitmap = MutableStateFlow<Bitmap?>(null)
     val attachedBitmap: StateFlow<Bitmap?> = _attachedBitmap.asStateFlow()
 
+    private val _lastFailedPrompt = MutableStateFlow<Pair<String, Long>?>(null)
+    val lastFailedPrompt: StateFlow<Pair<String, Long>?> = _lastFailedPrompt.asStateFlow()
+
     private var activeGenerationJob: Job? = null
 
     val conversations: StateFlow<List<Conversation>> =
@@ -82,6 +85,7 @@ class ChatViewModel(
     fun selectConversation(conversationId: String?) {
         _activeConversationId.value = conversationId
         _errorMessage.value = null
+        _lastFailedPrompt.value = null
     }
 
     fun selectModel(modelId: String) {
@@ -94,12 +98,14 @@ class ChatViewModel(
 
     fun clearError() {
         _errorMessage.value = null
+        _lastFailedPrompt.value = null
     }
 
     fun startNewConversation() {
         _activeConversationId.value = null
         _streamingReply.value = null
         _errorMessage.value = null
+        _lastFailedPrompt.value = null
     }
 
     fun renameConversation(conversationId: String, title: String) {
@@ -132,15 +138,14 @@ class ChatViewModel(
         activeGenerationJob = viewModelScope.launch {
             _isGenerating.value = true
             _errorMessage.value = null
+            _lastFailedPrompt.value = null
             _streamingReply.value = ""
 
             try {
-                val creditRes = firestoreRepo.consumeCredits(creditCost)
-                if (creditRes.isFailure) {
-                    _errorMessage.value = creditRes.exceptionOrNull()?.localizedMessage
+                val creditCheck = firestoreRepo.hasEnoughCredits(creditCost)
+                if (creditCheck.isFailure) {
+                    _errorMessage.value = creditCheck.exceptionOrNull()?.localizedMessage
                         ?: "Insufficient credits"
-                    _isGenerating.value = false
-                    _streamingReply.value = null
                     return@launch
                 }
 
@@ -152,24 +157,35 @@ class ChatViewModel(
                     if (created.isFailure) {
                         _errorMessage.value = created.exceptionOrNull()?.localizedMessage
                             ?: "Could not start conversation"
-                        _isGenerating.value = false
-                        _streamingReply.value = null
+                        _lastFailedPrompt.value = cleanPrompt to creditCost
                         return@launch
                     }
                     convId = created.getOrThrow()
                     _activeConversationId.value = convId
                 }
 
-                val historyPairs = messages.value.takeLast(12).map { it.role to it.text }
-                firestoreRepo.appendMessage(
-                    conversationId = convId,
-                    role = "user",
-                    text = cleanPrompt.ifBlank { "[Attached Image]" },
-                    modelId = _selectedModelId.value,
-                    creditsUsed = 0L,
-                    hasAttachment = image != null,
-                    newTitleIfFirst = if (isFirst) cleanPrompt.take(48) else null
-                )
+                val existingMessages = messages.value
+                val historyPairs = existingMessages
+                    .dropLastWhile { it.role == "user" }
+                    .takeLast(12)
+                    .map { it.role to it.text }
+
+                val userDisplayText = cleanPrompt.ifBlank { "[Attached Image]" }
+                val alreadyPendingSameUserTurn = existingMessages.lastOrNull()?.let {
+                    it.role == "user" && it.text == userDisplayText
+                } == true
+
+                if (!alreadyPendingSameUserTurn) {
+                    firestoreRepo.appendMessage(
+                        conversationId = convId,
+                        role = "user",
+                        text = userDisplayText,
+                        modelId = _selectedModelId.value,
+                        creditsUsed = 0L,
+                        hasAttachment = image != null,
+                        newTitleIfFirst = if (isFirst) cleanPrompt.take(48) else null
+                    )
+                }
                 _attachedBitmap.value = null
 
                 var finalReply = ""
@@ -184,8 +200,15 @@ class ChatViewModel(
                 }
 
                 if (finalReply.isBlank()) {
-                    _errorMessage.value = "Model returned an empty response."
+                    _errorMessage.value = "Model returned an empty response. Tap Retry."
+                    _lastFailedPrompt.value = cleanPrompt to creditCost
                 } else {
+                    val deductRes = firestoreRepo.consumeCredits(creditCost)
+                    if (deductRes.isFailure) {
+                        _errorMessage.value = deductRes.exceptionOrNull()?.localizedMessage
+                            ?: "Credit verification failed."
+                        return@launch
+                    }
                     firestoreRepo.appendMessage(
                         conversationId = convId,
                         role = "model",
@@ -197,17 +220,25 @@ class ChatViewModel(
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e("ChatVM", "Chat request timed out", e)
-                _errorMessage.value = "AI response timed out. Please try again."
+                _errorMessage.value = "AI response timed out. Tap Retry to try again."
+                _lastFailedPrompt.value = cleanPrompt to creditCost
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e("ChatVM", "Chat generation failed", e)
                 _errorMessage.value = e.localizedMessage ?: "Failed to generate AI response."
+                _lastFailedPrompt.value = cleanPrompt to creditCost
             } finally {
                 _streamingReply.value = null
                 _isGenerating.value = false
             }
         }
+    }
+
+    fun retryLastPrompt() {
+        val (prompt, cost) = _lastFailedPrompt.value ?: return
+        _lastFailedPrompt.value = null
+        sendMessage(prompt, cost)
     }
 
     fun regenerateLastResponse(creditCost: Long = 2L) {

@@ -91,6 +91,7 @@ fun ChatScreen(
     val isGenerating by viewModel.isGenerating.collectAsStateWithLifecycle()
     val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
     val attachedBitmap by viewModel.attachedBitmap.collectAsStateWithLifecycle()
+    val lastFailedPrompt by viewModel.lastFailedPrompt.collectAsStateWithLifecycle()
 
     var inputText by remember { mutableStateOf("") }
     var showHistorySheet by remember { mutableStateOf(false) }
@@ -116,11 +117,26 @@ fun ChatScreen(
     ) { uri ->
         if (uri != null) {
             val bmp: Bitmap? = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri))
+                val decoded = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val source = ImageDecoder.createSource(context.contentResolver, uri)
+                    ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    }
                 } else {
                     @Suppress("DEPRECATION")
                     MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
+                }
+                val maxDim = 1024
+                if (decoded.width > maxDim || decoded.height > maxDim) {
+                    val scale = maxDim.toFloat() / maxOf(decoded.width, decoded.height).toFloat()
+                    Bitmap.createScaledBitmap(
+                        decoded,
+                        (decoded.width * scale).toInt().coerceAtLeast(1),
+                        (decoded.height * scale).toInt().coerceAtLeast(1),
+                        true
+                    )
+                } else {
+                    decoded
                 }
             }.getOrNull()
             viewModel.setAttachedBitmap(bmp)
@@ -222,6 +238,14 @@ fun ChatScreen(
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.weight(1f)
                     )
+                    if (lastFailedPrompt != null && !isGenerating) {
+                        TextButton(
+                            onClick = { viewModel.retryLastPrompt() },
+                            modifier = Modifier.testTag("chat_retry_button")
+                        ) {
+                            Text("Retry")
+                        }
+                    }
                     IconButton(onClick = { viewModel.clearError() }, modifier = Modifier.size(32.dp)) {
                         Icon(Icons.Rounded.Close, contentDescription = "Dismiss error", tint = MaterialTheme.colorScheme.error)
                     }
