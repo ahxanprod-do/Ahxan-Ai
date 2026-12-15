@@ -378,7 +378,10 @@ fun ChatScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            Text("Streaming response...", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                text = if (streamingReply.isNullOrBlank()) "Thinking..." else "Streaming response...",
+                                style = MaterialTheme.typography.labelMedium
+                            )
                         }
                         if (!streamingReply.isNullOrBlank()) {
                             Spacer(Modifier.height(8.dp))

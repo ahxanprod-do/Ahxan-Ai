@@ -49,7 +49,7 @@ data class ApiPlaygroundResult(
 class BackendClient {
     private val client = OkHttpClient.Builder()
         .connectTimeout(45, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
         .writeTimeout(45, TimeUnit.SECONDS)
         .build()
 
@@ -102,6 +102,14 @@ class BackendClient {
             }
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    suspend fun prewarm(baseUrl: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanBase = normalizeBaseUrl(baseUrl)
+            val req = Request.Builder().url("$cleanBase/health").get().build()
+            client.newCall(req).execute().close()
         }
     }
 

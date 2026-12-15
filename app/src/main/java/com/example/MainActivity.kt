@@ -271,6 +271,7 @@ private fun AuthenticatedWorkspace(
 
     LaunchedEffect(backendUrl) {
         aiRepo.backendBaseUrl = backendUrl
+        backendClient.prewarm(backendUrl)
     }
 
     val apiKeys by billingVm.apiKeys.collectAsStateWithLifecycle()
