@@ -23,5 +23,7 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: HF_TOKEN
+        sync: false
       - key: FIREBASE_SERVICE_ACCOUNT_JSON
         sync: false

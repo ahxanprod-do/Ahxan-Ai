@@ -14,10 +14,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -56,6 +60,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
@@ -617,18 +622,28 @@ private fun AuthenticatedWorkspace(
                                 }
                             }
                         }
-                        Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxSize()
+                                .imePadding()
+                        ) {
                             mainContent()
                         }
                     }
                 }
             } else {
+                val density = LocalDensity.current
+                val imeBottomPx = WindowInsets.ime.getBottom(density)
+                val navBarBottomPx = WindowInsets.navigationBars.getBottom(density)
+                val isKeyboardOpen = imeBottomPx > navBarBottomPx + with(density) { 24.dp.roundToPx() }
+
                 Scaffold(
                     containerColor = Color.Transparent,
                     contentColor = MaterialTheme.colorScheme.onBackground,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     bottomBar = {
-                        if (overlayRoute == OverlayRoute.NONE) {
+                        if (overlayRoute == OverlayRoute.NONE && !isKeyboardOpen) {
                             NavigationBar(
                                 containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f)
                             ) {
@@ -652,6 +667,8 @@ private fun AuthenticatedWorkspace(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(innerPadding)
+                            .consumeWindowInsets(innerPadding)
+                            .imePadding()
                     ) {
                         mainContent()
                     }

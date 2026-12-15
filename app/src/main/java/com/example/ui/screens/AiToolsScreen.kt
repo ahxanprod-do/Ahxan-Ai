@@ -522,7 +522,7 @@ fun ToolDetailScreen(
                 ToolExecutionState.Loading -> {
                     GlassCard(borderHighlight = true, modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = if (tool.mode == ToolMode.IMAGE_GEN) "Synthesizing image with Nano Banana 2.1 (up to 60s)..."
+                            text = if (tool.mode == ToolMode.IMAGE_GEN) "Synthesizing image (up to 60s)..."
                             else "Generating response...",
                             style = MaterialTheme.typography.titleMedium
                         )

@@ -57,6 +57,7 @@ const PAYZAPI_BASE_URL = (process.env.PAYZAPI_BASE_URL || "https://payzapi.in/ap
 );
 const PAYZAPI_API_KEY = process.env.PAYZAPI_API_KEY || "";
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+const HF_TOKEN = (process.env.HF_TOKEN || "").trim();
 const BOOTSTRAP_ADMIN_EMAIL = process.env.BOOTSTRAP_ADMIN_EMAIL || "ahxantalib@gmail.com";
 
 // In-memory sliding window rate limiter per API key (RPM)
@@ -137,6 +138,8 @@ app.get("/health", (_req, res) => {
     payzapiBaseUrl: PAYZAPI_BASE_URL,
     payzapiConfigured: Boolean(PAYZAPI_API_KEY && PAYZAPI_API_KEY !== "YOUR_NEW_API_KEY"),
     upstreamAiConfigured: Boolean(GEMINI_API_KEY && GEMINI_API_KEY !== "YOUR_SERVER_GEMINI_API_KEY"),
+    hfImageConfigured: Boolean(HF_TOKEN && HF_TOKEN !== "YOUR_HUGGINGFACE_TOKEN"),
+    freeImageFallbackEnabled: true,
   });
 });
 
@@ -261,16 +264,27 @@ async function recordApiLog(
 }
 
 const TEXT_FALLBACK_MODELS = [
-  "gemini-3.5-flash-lite",
   "gemini-2.5-flash",
   "gemini-2.5-flash-lite",
+  "gemini-3.5-flash-lite",
 ];
 
 const IMAGE_FALLBACK_MODELS = [
-  "gemini-nano-banana-2.1",
   "gemini-2.5-flash-image",
-  "gemini-2.0-flash-exp-image-generation",
+  "gemini-3.1-flash-image-preview",
+  "gemini-2.5-flash-image-preview",
+  "gemini-2.0-flash-preview-image-generation",
+  "gemini-nano-banana-2.1",
 ];
+
+const IMAGEN_FALLBACK_MODELS = [
+  "imagen-4.0-generate-001",
+  "imagen-3.0-generate-002",
+];
+
+const resolvedModelCache = new Map<string, string>();
+let cachedAvailableImageModels: { expiresAt: number; models: string[] } | null = null;
+let geminiImageBlockedUntil = 0;
 
 async function callUpstreamGemini(modelId: string, payload: unknown): Promise<globalThis.Response> {
   if (!GEMINI_API_KEY || GEMINI_API_KEY === "YOUR_SERVER_GEMINI_API_KEY") {
@@ -286,15 +300,46 @@ async function callUpstreamGemini(modelId: string, payload: unknown): Promise<gl
   });
 }
 
+async function discoverImageModelsFromApi(): Promise<string[]> {
+  if (!GEMINI_API_KEY || GEMINI_API_KEY === "YOUR_SERVER_GEMINI_API_KEY") return [];
+  if (cachedAvailableImageModels && cachedAvailableImageModels.expiresAt > Date.now()) {
+    return cachedAvailableImageModels.models;
+  }
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(GEMINI_API_KEY)}`
+    );
+    if (!res.ok) return [];
+    const body = (await res.json()) as {
+      models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+    };
+    const found = (body.models || [])
+      .map((m) => String(m.name || "").replace(/^models\//, ""))
+      .filter((name) => /image|imagen/i.test(name));
+    cachedAvailableImageModels = {
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      models: found,
+    };
+    return found;
+  } catch {
+    return [];
+  }
+}
+
 async function callUpstreamGeminiWithFallback(
   requestedModel: string,
   fallbackList: string[],
   payload: unknown
 ): Promise<{ upstream: globalThis.Response; data: any; usedModel: string }> {
-  const candidates = Array.from(new Set([requestedModel, ...fallbackList].filter(Boolean)));
+  const cachedModel = resolvedModelCache.get(requestedModel);
+  const candidates = Array.from(
+    new Set([cachedModel, requestedModel, ...fallbackList].filter((m): m is string => Boolean(m)))
+  );
   let lastUpstream: globalThis.Response | null = null;
   let lastData: any = {};
   let lastModel = candidates[0] || requestedModel;
+  let bestErrorStatus = 0;
+  let bestErrorData: any = null;
 
   for (const candidate of candidates) {
     const upstream = await callUpstreamGemini(candidate, payload);
@@ -303,12 +348,23 @@ async function callUpstreamGeminiWithFallback(
     lastData = data;
     lastModel = candidate;
     if (upstream.ok) {
+      resolvedModelCache.set(requestedModel, candidate);
       return { upstream, data, usedModel: candidate };
     }
-    // Retry next candidate only when upstream rejects the model ID / capability (404/400) or transient 429/503
+    if (upstream.status !== 404 && !bestErrorStatus) {
+      bestErrorStatus = upstream.status;
+      bestErrorData = data;
+    }
     if (![400, 404, 429, 503].includes(upstream.status)) {
       break;
     }
+  }
+  if (bestErrorStatus && lastUpstream?.status === 404) {
+    return {
+      upstream: { ok: false, status: bestErrorStatus } as globalThis.Response,
+      data: bestErrorData,
+      usedModel: lastModel,
+    };
   }
   return { upstream: lastUpstream!, data: lastData, usedModel: lastModel };
 }
@@ -367,6 +423,216 @@ app.post("/api/v1/chat/completions", async (req, res) => {
   }
 });
 
+async function enrichImagePromptWithVision(
+  prompt: string,
+  imageBase64?: string,
+  imageMimeType?: string
+): Promise<string> {
+  if (!imageBase64 || !GEMINI_API_KEY || GEMINI_API_KEY === "YOUR_SERVER_GEMINI_API_KEY") {
+    return prompt;
+  }
+  try {
+    const { upstream, data } = await callUpstreamGeminiWithFallback(
+      "gemini-2.5-flash",
+      TEXT_FALLBACK_MODELS,
+      {
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { inlineData: { mimeType: imageMimeType || "image/jpeg", data: imageBase64 } },
+              {
+                text: `Analyze this reference image and combine its visual subject, colors, composition, and style with the user's request: "${prompt}". Return ONLY one concise, vivid English image-generation prompt (max 70 words).`,
+              },
+            ],
+          },
+        ],
+        generationConfig: { thinkingConfig: { thinkingBudget: 0 } },
+      }
+    );
+    if (upstream.ok) {
+      const enriched =
+        (data.candidates as Array<{ content?: { parts?: Array<{ text?: string }> } }> | undefined)
+          ?.[0]?.content?.parts?.map((p) => p.text || "").join("").trim() || "";
+      if (enriched) {
+        return enriched.slice(0, 400);
+      }
+    }
+  } catch {
+    // Fall back to original user prompt if vision enrichment fails
+  }
+  return prompt;
+}
+
+async function generateViaHuggingFace(
+  prompt: string
+): Promise<{ model: string; b64_json: string; mime_type: string } | null> {
+  if (!HF_TOKEN || HF_TOKEN === "YOUR_HUGGINGFACE_TOKEN") return null;
+  const hfModels = [
+    "black-forest-labs/FLUX.1-schnell",
+    "stabilityai/stable-diffusion-xl-base-1.0",
+  ];
+  for (const hfModel of hfModels) {
+    try {
+      const hfRes = await fetch(`https://router.huggingface.co/hf-inference/models/${hfModel}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${HF_TOKEN}`,
+          "Content-Type": "application/json",
+          Accept: "image/png",
+        },
+        body: JSON.stringify({ inputs: prompt }),
+        signal: AbortSignal.timeout(45_000),
+      });
+      const contentType = (hfRes.headers.get("content-type") || "").toLowerCase();
+      if (hfRes.ok && contentType.startsWith("image/")) {
+        const buf = Buffer.from(await hfRes.arrayBuffer());
+        if (buf.length > 1000) {
+          return {
+            model: `hf/${hfModel}`,
+            b64_json: buf.toString("base64"),
+            mime_type: contentType.split(";")[0] || "image/png",
+          };
+        }
+      }
+    } catch {
+      // Try next HF model or Pollinations fallback
+    }
+  }
+  return null;
+}
+
+async function generateViaPollinations(
+  prompt: string
+): Promise<{ model: string; b64_json: string; mime_type: string }> {
+  const cleanPrompt = prompt.replace(/\s+/g, " ").trim().slice(0, 380);
+  const attempts = [
+    { width: 768, height: 768, seed: Math.floor(Math.random() * 1_000_000) },
+    { width: 512, height: 512, seed: Math.floor(Math.random() * 1_000_000) },
+  ];
+  let lastError = "Pollinations free image service is temporarily busy.";
+
+  for (const cfg of attempts) {
+    try {
+      const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=${cfg.width}&height=${cfg.height}&nologo=true&seed=${cfg.seed}`;
+      const res = await fetch(url, {
+        headers: {
+          "User-Agent": "AhxanAI-Lab-Backend/1.0",
+          Accept: "image/*",
+        },
+        signal: AbortSignal.timeout(45_000),
+      });
+      const contentType = (res.headers.get("content-type") || "").toLowerCase();
+      if (res.ok && contentType.startsWith("image/")) {
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > 1000) {
+          return {
+            model: "pollinations-flux",
+            b64_json: buf.toString("base64"),
+            mime_type: contentType.split(";")[0] || "image/jpeg",
+          };
+        }
+      }
+      lastError = `Free image provider returned HTTP ${res.status}`;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : "Free image generation timed out";
+    }
+  }
+  throw new Error(lastError);
+}
+
+async function generateImageWithProviders(params: {
+  prompt: string;
+  requestedModel?: string;
+  imageBase64?: string;
+  imageMimeType?: string;
+}): Promise<{ model: string; b64_json: string; mime_type: string }> {
+  const { prompt, requestedModel, imageBase64, imageMimeType } = params;
+  const geminiConfigured = Boolean(GEMINI_API_KEY && GEMINI_API_KEY !== "YOUR_SERVER_GEMINI_API_KEY");
+
+  if (geminiConfigured && Date.now() > geminiImageBlockedUntil) {
+    const parts: Array<Record<string, unknown>> = [];
+    if (imageBase64) {
+      parts.push({ inlineData: { mimeType: imageMimeType || "image/jpeg", data: imageBase64 } });
+    }
+    parts.push({ text: prompt });
+
+    const discovered = await discoverImageModelsFromApi();
+    const geminiCandidates = Array.from(
+      new Set([
+        ...(requestedModel ? [requestedModel] : []),
+        ...discovered.filter((m) => !/^imagen-/i.test(m)),
+        ...IMAGE_FALLBACK_MODELS,
+      ])
+    );
+
+    const { upstream, data, usedModel } = await callUpstreamGeminiWithFallback(
+      geminiCandidates[0] || "gemini-2.5-flash-image",
+      geminiCandidates,
+      {
+        contents: [{ role: "user", parts }],
+        generationConfig: { responseModalities: ["IMAGE", "TEXT"] },
+      }
+    );
+
+    if (upstream.ok) {
+      const imagePart = (
+        data.candidates as
+          | Array<{ content?: { parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> } }>
+          | undefined
+      )?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+      if (imagePart?.inlineData?.data) {
+        return {
+          model: usedModel,
+          b64_json: imagePart.inlineData.data,
+          mime_type: imagePart.inlineData.mimeType || "image/png",
+        };
+      }
+    }
+
+    if (!imageBase64) {
+      const imagenCandidates = Array.from(
+        new Set([...discovered.filter((m) => /^imagen-/i.test(m)), ...IMAGEN_FALLBACK_MODELS])
+      );
+      for (const imgModel of imagenCandidates) {
+        const predictRes = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+            imgModel
+          )}:predict?key=${encodeURIComponent(GEMINI_API_KEY)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              instances: [{ prompt }],
+              parameters: { sampleCount: 1 },
+            }),
+          }
+        );
+        const predictData = (await predictRes.json().catch(() => ({}))) as {
+          predictions?: Array<{ bytesBase64Encoded?: string; mimeType?: string }>;
+        };
+        if (predictRes.ok && predictData.predictions?.[0]?.bytesBase64Encoded) {
+          return {
+            model: imgModel,
+            b64_json: predictData.predictions[0].bytesBase64Encoded,
+            mime_type: predictData.predictions[0].mimeType || "image/png",
+          };
+        }
+      }
+    }
+
+    // Cache Google image block for 30 minutes so subsequent requests skip doomed retries
+    geminiImageBlockedUntil = Date.now() + 30 * 60 * 1000;
+  }
+
+  const finalPrompt = await enrichImagePromptWithVision(prompt, imageBase64, imageMimeType);
+  const hfResult = await generateViaHuggingFace(finalPrompt);
+  if (hfResult) {
+    return hfResult;
+  }
+  return generateViaPollinations(finalPrompt);
+}
+
 app.post("/api/v1/images/generations", async (req, res) => {
   const startedAt = Date.now();
   const model = typeof req.body?.model === "string" ? req.body.model : "gemini-nano-banana-2.1";
@@ -383,32 +649,15 @@ app.post("/api/v1/images/generations", async (req, res) => {
   }
 
   try {
-    const { upstream, data, usedModel } = await callUpstreamGeminiWithFallback(
-      model,
-      IMAGE_FALLBACK_MODELS,
-      {
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: { responseModalities: ["IMAGE", "TEXT"] },
-      }
-    );
-    if (!upstream.ok) {
-      await recordApiLog(gate.ctx, "/api/v1/images/generations", upstream.status, startedAt);
-      res.status(upstream.status).json({ error: data.error?.message || "Upstream image error" });
-      return;
-    }
-
-    const imagePart = (
-      data.candidates as
-        | Array<{ content?: { parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> } }>
-        | undefined
-    )?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    const generated = await generateImageWithProviders({
+      prompt,
+      requestedModel: model,
+    });
     await recordApiLog(gate.ctx, "/api/v1/images/generations", 200, startedAt);
     res.json({
       created: Math.floor(Date.now() / 1000),
-      model: usedModel,
-      data: imagePart?.inlineData
-        ? [{ b64_json: imagePart.inlineData.data, mime_type: imagePart.inlineData.mimeType }]
-        : [],
+      model: generated.model,
+      data: [{ b64_json: generated.b64_json, mime_type: generated.mime_type }],
       usage: { credits_charged: gate.ctx.creditCost },
     });
   } catch (err) {
@@ -567,19 +816,34 @@ app.post("/api/app/generate", requireFirebaseAuth, async (req: AuthedRequest, re
   turnParts.push({ text: prompt || "Analyze the attached image." });
   contents.push({ role: "user", parts: turnParts });
 
-  const payload: Record<string, unknown> = { contents };
+  const fastPayload: Record<string, unknown> = {
+    contents,
+    generationConfig: {
+      thinkingConfig: { thinkingBudget: 0 },
+    },
+  };
+  const plainPayload: Record<string, unknown> = { contents };
   if (systemInstruction) {
-    payload.systemInstruction = { parts: [{ text: systemInstruction }] };
+    fastPayload.systemInstruction = { parts: [{ text: systemInstruction }] };
+    plainPayload.systemInstruction = { parts: [{ text: systemInstruction }] };
   }
 
   try {
-    const { upstream, data, usedModel } = await callUpstreamGeminiWithFallback(
+    let { upstream, data, usedModel } = await callUpstreamGeminiWithFallback(
       model,
       TEXT_FALLBACK_MODELS,
-      payload
+      fastPayload
     );
+    if (!upstream.ok && upstream.status === 400) {
+      ({ upstream, data, usedModel } = await callUpstreamGeminiWithFallback(
+        model,
+        TEXT_FALLBACK_MODELS,
+        plainPayload
+      ));
+    }
     if (!upstream.ok) {
-      res.status(upstream.status).json({ error: data.error?.message || "Upstream Gemini error" });
+      const safeStatus = upstream.status === 404 ? 502 : upstream.status;
+      res.status(safeStatus).json({ error: data?.error?.message || "Upstream Gemini error" });
       return;
     }
     const text =
@@ -611,39 +875,17 @@ app.post("/api/app/image", requireFirebaseAuth, async (req: AuthedRequest, res) 
     return;
   }
 
-  const parts: Array<Record<string, unknown>> = [];
-  if (imageBase64) {
-    parts.push({ inlineData: { mimeType: imageMimeType, data: imageBase64 } });
-  }
-  parts.push({ text: prompt });
-
   try {
-    const { upstream, data, usedModel } = await callUpstreamGeminiWithFallback(
-      "gemini-nano-banana-2.1",
-      IMAGE_FALLBACK_MODELS,
-      {
-        contents: [{ role: "user", parts }],
-        generationConfig: { responseModalities: ["IMAGE", "TEXT"] },
-      }
-    );
-    if (!upstream.ok) {
-      res.status(upstream.status).json({ error: data.error?.message || "Upstream image error" });
-      return;
-    }
-    const imagePart = (
-      data.candidates as
-        | Array<{ content?: { parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> } }>
-        | undefined
-    )?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-    if (!imagePart?.inlineData?.data) {
-      res.status(502).json({ error: "No image returned by upstream Gemini model." });
-      return;
-    }
+    const generated = await generateImageWithProviders({
+      prompt,
+      imageBase64: imageBase64 || undefined,
+      imageMimeType,
+    });
     res.json({
       ok: true,
-      model: usedModel,
-      b64_json: imagePart.inlineData.data,
-      mime_type: imagePart.inlineData.mimeType || "image/png",
+      model: generated.model,
+      b64_json: generated.b64_json,
+      mime_type: generated.mime_type,
     });
   } catch (err) {
     res.status(502).json({ error: err instanceof Error ? err.message : "Image gateway error" });

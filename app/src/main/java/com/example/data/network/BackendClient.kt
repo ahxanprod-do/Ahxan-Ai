@@ -348,10 +348,11 @@ class BackendClient {
                 val raw = res.body?.string().orEmpty()
                 val json = runCatching { JSONObject(raw) }.getOrNull()
                 if (!res.isSuccessful) {
-                    val msg = if (res.code == 404) {
+                    val parsedErr = json?.optString("error")?.ifBlank { null }
+                    val msg = parsedErr ?: if (res.code == 404) {
                         "Backend AI endpoint (/api/app/generate) not deployed yet on $cleanBase. Push & redeploy Render backend."
                     } else {
-                        json?.optString("error")?.ifBlank { null } ?: "Backend AI HTTP ${res.code}"
+                        "Backend AI HTTP ${res.code}"
                     }
                     return@withContext Result.failure(IllegalStateException(msg))
                 }
@@ -387,10 +388,11 @@ class BackendClient {
                 val raw = res.body?.string().orEmpty()
                 val json = runCatching { JSONObject(raw) }.getOrNull()
                 if (!res.isSuccessful) {
-                    val msg = if (res.code == 404) {
+                    val parsedErr = json?.optString("error")?.ifBlank { null }
+                    val msg = parsedErr ?: if (res.code == 404) {
                         "Backend Image endpoint (/api/app/image) not deployed yet on $cleanBase. Push & redeploy Render backend."
                     } else {
-                        json?.optString("error")?.ifBlank { null } ?: "Backend Image HTTP ${res.code}"
+                        "Backend Image HTTP ${res.code}"
                     }
                     return@withContext Result.failure(IllegalStateException(msg))
                 }
