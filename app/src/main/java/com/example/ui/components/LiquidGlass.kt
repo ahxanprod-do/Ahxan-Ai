@@ -38,10 +38,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,23 +90,25 @@ fun AuroraBackground(
             .drawBehind {
                 val cyanAlpha = if (palette.isDark) 0.16f else 0.12f
                 val violetAlpha = if (palette.isDark) 0.18f else 0.10f
-                drawCircle(
+                drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(palette.glowCyan.copy(alpha = cyanAlpha), Color.Transparent),
                         center = Offset(size.width * (0.18f + 0.12f * drift), size.height * 0.12f),
-                        radius = size.maxDimension * 0.55f
+                        radius = size.maxDimension * 0.65f
                     )
                 )
-                drawCircle(
+                drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(palette.glowViolet.copy(alpha = violetAlpha), Color.Transparent),
                         center = Offset(size.width * (0.85f - 0.12f * drift), size.height * 0.78f),
-                        radius = size.maxDimension * 0.6f
+                        radius = size.maxDimension * 0.7f
                     )
                 )
             }
     ) {
-        content()
+        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onBackground) {
+            content()
+        }
     }
 }
 
@@ -138,7 +142,9 @@ fun GlassCard(
         .let { if (onClick != null) it.clickable(onClick = onClick) else it }
         .padding(contentPadding)
 
-    Column(modifier = cardModifier, content = content)
+    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+        Column(modifier = cardModifier, content = content)
+    }
 }
 
 @Composable

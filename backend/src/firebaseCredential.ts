@@ -269,6 +269,18 @@ export function parseServiceAccountJson(rawEnvValue: string): ServiceAccount & {
     );
   }
 
+  if ("project_info" in parsedRecord && "client" in parsedRecord) {
+    throw new Error(
+      `Invalid FIREBASE_SERVICE_ACCOUNT_JSON: detected Firebase Android client config (google-services.json) with keys [${safeKeyList(parsedRecord)}]. Replace it in Render Environment with a Firebase Admin Service Account Private Key JSON (Firebase Console -> Project Settings -> Service accounts -> Generate new private key) containing top-level "project_id", "client_email", and "private_key".`
+    );
+  }
+
+  if (("installed" in parsedRecord || "web" in parsedRecord) && !("project_id" in parsedRecord)) {
+    throw new Error(
+      `Invalid FIREBASE_SERVICE_ACCOUNT_JSON: detected an OAuth 2.0 client JSON ([${safeKeyList(parsedRecord)}]) instead of a Firebase Admin Service Account Private Key JSON.`
+    );
+  }
+
   const projectId =
     nonEmptyString(parsedRecord.project_id) ?? nonEmptyString(parsedRecord.projectId);
   if (!projectId) {

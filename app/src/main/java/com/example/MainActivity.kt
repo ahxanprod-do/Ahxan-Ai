@@ -2,6 +2,7 @@ package com.example
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -42,6 +43,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -155,6 +157,28 @@ class MainActivity : ComponentActivity() {
                 else -> isSystemInDarkTheme()
             }
 
+            DisposableEffect(darkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.TRANSPARENT
+                        )
+                    },
+                    navigationBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.TRANSPARENT
+                        )
+                    }
+                )
+                onDispose {}
+            }
+
             AhxanAILabTheme(darkTheme = darkTheme) {
                 Box(modifier = Modifier.fillMaxSize()) {
                     when {
@@ -207,8 +231,8 @@ private fun AuthenticatedWorkspace(
         FirebaseFirestore.getInstance(context.getString(R.string.firestore_database_id))
     }
     val firestoreRepo = remember(uid) { FirestoreRepository(firestoreDb, Firebase.auth) }
-    val aiRepo = remember { AiLogicRepository() }
     val backendClient = remember { BackendClient() }
+    val aiRepo = remember(uid) { AiLogicRepository(backendClient = backendClient, firebaseAuth = Firebase.auth) }
 
     val sessionVm: MainSessionViewModel = viewModel(
         key = "session_$uid",
@@ -244,6 +268,10 @@ private fun AuthenticatedWorkspace(
     val isAdmin by sessionVm.isAdmin.collectAsStateWithLifecycle()
     val backendUrl by sessionVm.backendUrl.collectAsStateWithLifecycle()
     val statusBanner by sessionVm.statusBanner.collectAsStateWithLifecycle()
+
+    LaunchedEffect(backendUrl) {
+        aiRepo.backendBaseUrl = backendUrl
+    }
 
     val apiKeys by billingVm.apiKeys.collectAsStateWithLifecycle()
     val orders by billingVm.orders.collectAsStateWithLifecycle()
@@ -490,6 +518,10 @@ private fun AuthenticatedWorkspace(
                                     viewModel = chatVm,
                                     models = models,
                                     creditsBalance = userProfile?.creditsBalance ?: 0L,
+                                    isDarkTheme = darkTheme,
+                                    onToggleTheme = {
+                                        sessionVm.setThemeMode(if (darkTheme) "light" else "dark")
+                                    },
                                     initialPrompt = pendingChatPrompt,
                                     onInitialPromptConsumed = { pendingChatPrompt = null }
                                 )
@@ -519,6 +551,9 @@ private fun AuthenticatedWorkspace(
                                     onClearBillingFeedback = { billingVm.clearFeedback() },
                                     onSavePreferences = { name, theme, modelId, rate, pitch ->
                                         sessionVm.updateProfile(name, theme, modelId, rate, pitch)
+                                    },
+                                    onThemeModeChange = { mode ->
+                                        sessionVm.setThemeMode(mode)
                                     },
                                     onSaveBackendUrl = { url ->
                                         sessionVm.setBackendUrl(url)
@@ -550,6 +585,7 @@ private fun AuthenticatedWorkspace(
             if (useNavRail) {
                 Scaffold(
                     containerColor = Color.Transparent,
+                    contentColor = MaterialTheme.colorScheme.onBackground,
                     contentWindowInsets = WindowInsets(0, 0, 0, 0),
                     snackbarHost = { SnackbarHost(snackbarHostState) }
                 ) { padding ->
@@ -588,6 +624,7 @@ private fun AuthenticatedWorkspace(
             } else {
                 Scaffold(
                     containerColor = Color.Transparent,
+                    contentColor = MaterialTheme.colorScheme.onBackground,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     bottomBar = {
                         if (overlayRoute == OverlayRoute.NONE) {

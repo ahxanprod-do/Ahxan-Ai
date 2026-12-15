@@ -37,5 +37,25 @@ await check(
 );
 await check("PayZapi Check Auth Guard", "/api/payments/check?order_id=test", { method: "GET" }, [401]);
 await check("Admin Reset Auth Guard", "/api/admin/monthly-reset", { method: "POST" }, [401]);
+await check(
+  "In-App AI Generate Auth Guard",
+  "/api/app/generate",
+  {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "gemini-4-hydrogen", prompt: "ping" }),
+  },
+  [401]
+);
+await check(
+  "In-App AI Image Auth Guard",
+  "/api/app/image",
+  {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "ping" }),
+  },
+  [401]
+);
 
 console.log(`All backend smoke checks passed against ${baseUrl}`);

@@ -50,7 +50,7 @@ class MainSessionViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), "dark")
 
     val backendUrl: StateFlow<String> = prefsStore.backendUrl
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), "http://10.0.2.2:8787")
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), "https://ahxanai-backend.onrender.com")
 
     val userProfileState: StateFlow<SessionUiState<UserProfile?>> =
         firestoreRepo.observeUserProfile(currentUserId)

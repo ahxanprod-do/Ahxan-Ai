@@ -122,6 +122,7 @@ fun ProfileScreen(
         ttsRate: Double,
         ttsPitch: Double
     ) -> Unit,
+    onThemeModeChange: (String) -> Unit,
     onSaveBackendUrl: (String) -> Unit,
     onOpenPlans: () -> Unit,
     onCheckOrderStatus: (String) -> Unit,
@@ -343,7 +344,10 @@ fun ProfileScreen(
                     listOf("dark" to "Dark", "light" to "Light", "system" to "System").forEach { (key, label) ->
                         FilterChip(
                             selected = selectedTheme == key,
-                            onClick = { selectedTheme = key },
+                            onClick = {
+                                selectedTheme = key
+                                onThemeModeChange(key)
+                            },
                             label = { Text(label) },
                             modifier = Modifier.testTag("profile_theme_$key")
                         )

@@ -55,16 +55,23 @@ class ToolsViewModel(
         viewModelScope.launch {
             _executionState.value = ToolExecutionState.Loading
             try {
-                val creditRes = firestoreRepo.consumeCredits(creditCost)
-                if (creditRes.isFailure) {
+                val creditCheck = firestoreRepo.hasEnoughCredits(creditCost)
+                if (creditCheck.isFailure) {
                     _executionState.value = ToolExecutionState.Error(
-                        creditRes.exceptionOrNull()?.localizedMessage ?: "Insufficient credits."
+                        creditCheck.exceptionOrNull()?.localizedMessage ?: "Insufficient credits."
                     )
                     return@launch
                 }
 
                 if (tool.mode == ToolMode.IMAGE_GEN) {
                     val bitmap = aiRepo.generateImage(cleanPrompt, attachedBitmap)
+                    val deductRes = firestoreRepo.consumeCredits(creditCost)
+                    if (deductRes.isFailure) {
+                        _executionState.value = ToolExecutionState.Error(
+                            deductRes.exceptionOrNull()?.localizedMessage ?: "Credit verification failed."
+                        )
+                        return@launch
+                    }
                     _executionState.value = ToolExecutionState.ImageSuccess(bitmap, cleanPrompt)
                     firestoreRepo.recordToolRun(
                         toolId = tool.toolId,
@@ -89,6 +96,13 @@ class ToolsViewModel(
                     if (finalOutput.isBlank()) {
                         _executionState.value = ToolExecutionState.Error("Model returned an empty response.")
                     } else {
+                        val deductRes = firestoreRepo.consumeCredits(creditCost)
+                        if (deductRes.isFailure) {
+                            _executionState.value = ToolExecutionState.Error(
+                                deductRes.exceptionOrNull()?.localizedMessage ?: "Credit verification failed."
+                            )
+                            return@launch
+                        }
                         _executionState.value = ToolExecutionState.TextSuccess(finalOutput)
                         firestoreRepo.recordToolRun(
                             toolId = tool.toolId,

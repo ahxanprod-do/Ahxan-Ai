@@ -10,7 +10,7 @@ import { resolveFirebaseCredential } from "./firebaseCredential.js";
 
 const app = express();
 app.use(helmet());
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "10mb" }));
 
 const allowedOrigins = new Set(
   (process.env.CORS_ORIGIN || "https://ahxanai.xo.je,http://localhost:10000")
@@ -260,6 +260,18 @@ async function recordApiLog(
     });
 }
 
+const TEXT_FALLBACK_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+];
+
+const IMAGE_FALLBACK_MODELS = [
+  "gemini-nano-banana-2.1",
+  "gemini-2.5-flash-image",
+  "gemini-2.0-flash-exp-image-generation",
+];
+
 async function callUpstreamGemini(modelId: string, payload: unknown): Promise<globalThis.Response> {
   if (!GEMINI_API_KEY || GEMINI_API_KEY === "YOUR_SERVER_GEMINI_API_KEY") {
     throw new Error("Server GEMINI_API_KEY is not configured.");
@@ -272,6 +284,33 @@ async function callUpstreamGemini(modelId: string, payload: unknown): Promise<gl
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+}
+
+async function callUpstreamGeminiWithFallback(
+  requestedModel: string,
+  fallbackList: string[],
+  payload: unknown
+): Promise<{ upstream: globalThis.Response; data: any; usedModel: string }> {
+  const candidates = Array.from(new Set([requestedModel, ...fallbackList].filter(Boolean)));
+  let lastUpstream: globalThis.Response | null = null;
+  let lastData: any = {};
+  let lastModel = candidates[0] || requestedModel;
+
+  for (const candidate of candidates) {
+    const upstream = await callUpstreamGemini(candidate, payload);
+    const data = await upstream.json().catch(() => ({}));
+    lastUpstream = upstream;
+    lastData = data;
+    lastModel = candidate;
+    if (upstream.ok) {
+      return { upstream, data, usedModel: candidate };
+    }
+    // Retry next candidate only when upstream rejects the model ID / capability (404/400) or transient 429/503
+    if (![400, 404, 429, 503].includes(upstream.status)) {
+      break;
+    }
+  }
+  return { upstream: lastUpstream!, data: lastData, usedModel: lastModel };
 }
 
 app.post("/api/v1/chat/completions", async (req, res) => {
@@ -294,11 +333,11 @@ app.post("/api/v1/chat/completions", async (req, res) => {
       role: m.role === "assistant" || m.role === "model" ? "model" : "user",
       parts: [{ text: String(m.content || "") }],
     }));
-    const upstream = await callUpstreamGemini(model, { contents });
-    const data = (await upstream.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      error?: { message?: string };
-    };
+    const { upstream, data, usedModel } = await callUpstreamGeminiWithFallback(
+      model,
+      TEXT_FALLBACK_MODELS,
+      { contents }
+    );
     if (!upstream.ok) {
       await recordApiLog(gate.ctx, "/api/v1/chat/completions", upstream.status, startedAt);
       res.status(upstream.status).json({ error: data.error?.message || "Upstream model error" });
@@ -306,12 +345,13 @@ app.post("/api/v1/chat/completions", async (req, res) => {
     }
 
     const replyText =
-      data.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+      (data.candidates as Array<{ content?: { parts?: Array<{ text?: string }> } }> | undefined)
+        ?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
     await recordApiLog(gate.ctx, "/api/v1/chat/completions", 200, startedAt);
     res.json({
       id: `chatcmpl_${crypto.randomUUID()}`,
       object: "chat.completion",
-      model,
+      model: usedModel,
       choices: [
         {
           index: 0,
@@ -343,27 +383,29 @@ app.post("/api/v1/images/generations", async (req, res) => {
   }
 
   try {
-    const upstream = await callUpstreamGemini(model, {
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
-      generationConfig: { responseModalities: ["IMAGE"] },
-    });
-    const data = (await upstream.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> };
-      }>;
-      error?: { message?: string };
-    };
+    const { upstream, data, usedModel } = await callUpstreamGeminiWithFallback(
+      model,
+      IMAGE_FALLBACK_MODELS,
+      {
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: { responseModalities: ["IMAGE", "TEXT"] },
+      }
+    );
     if (!upstream.ok) {
       await recordApiLog(gate.ctx, "/api/v1/images/generations", upstream.status, startedAt);
       res.status(upstream.status).json({ error: data.error?.message || "Upstream image error" });
       return;
     }
 
-    const imagePart = data.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    const imagePart = (
+      data.candidates as
+        | Array<{ content?: { parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> } }>
+        | undefined
+    )?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
     await recordApiLog(gate.ctx, "/api/v1/images/generations", 200, startedAt);
     res.json({
       created: Math.floor(Date.now() / 1000),
-      model,
+      model: usedModel,
       data: imagePart?.inlineData
         ? [{ b64_json: imagePart.inlineData.data, mime_type: imagePart.inlineData.mimeType }]
         : [],
@@ -464,6 +506,147 @@ app.post("/api/v1/audio/transcriptions", async (req, res) => {
   } catch (err) {
     await recordApiLog(gate.ctx, "/api/v1/audio/transcriptions", 502, startedAt);
     res.status(502).json({ error: err instanceof Error ? err.message : "Gateway error" });
+  }
+});
+
+// ============================================================================
+// 1B. AUTHENTICATED IN-APP AI GATEWAY (/api/app/*)
+//     Used as fallback when Firebase App Check rejects sideloaded APK builds.
+// ============================================================================
+app.post("/api/app/generate", requireFirebaseAuth, async (req: AuthedRequest, res) => {
+  const uid = req.firebaseUser!.uid;
+  const userSnap = await db.collection("users").doc(uid).get();
+  if (userSnap.exists && userSnap.data()?.suspended === true) {
+    res.status(403).json({ error: "Account suspended" });
+    return;
+  }
+
+  const model =
+    typeof req.body?.model === "string" && req.body.model.trim()
+      ? req.body.model.trim()
+      : "gemini-4-hydrogen";
+  const systemInstruction =
+    typeof req.body?.systemInstruction === "string" ? req.body.systemInstruction.trim() : "";
+  const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+  const imageBase64 = typeof req.body?.imageBase64 === "string" ? req.body.imageBase64.trim() : "";
+  const imageMimeType =
+    typeof req.body?.imageMimeType === "string" && req.body.imageMimeType.trim()
+      ? req.body.imageMimeType.trim()
+      : "image/jpeg";
+  const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+
+  if (!prompt && !imageBase64) {
+    res.status(400).json({ error: "prompt or imageBase64 is required" });
+    return;
+  }
+
+  const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
+  for (const item of rawHistory) {
+    const text = typeof item?.text === "string" ? item.text.trim() : "";
+    if (!text) continue;
+    const role = item?.role === "model" || item?.role === "assistant" ? "model" : "user";
+    const last = contents[contents.length - 1];
+    if (last && last.role === role) {
+      const firstPart = last.parts[0] as { text?: string };
+      firstPart.text = `${firstPart.text || ""}\n${text}`;
+    } else {
+      contents.push({ role, parts: [{ text }] });
+    }
+  }
+  while (contents.length > 0 && contents[0].role !== "user") {
+    contents.shift();
+  }
+  while (contents.length > 0 && contents[contents.length - 1].role !== "model") {
+    contents.pop();
+  }
+
+  const turnParts: Array<Record<string, unknown>> = [];
+  if (imageBase64) {
+    turnParts.push({ inlineData: { mimeType: imageMimeType, data: imageBase64 } });
+  }
+  turnParts.push({ text: prompt || "Analyze the attached image." });
+  contents.push({ role: "user", parts: turnParts });
+
+  const payload: Record<string, unknown> = { contents };
+  if (systemInstruction) {
+    payload.systemInstruction = { parts: [{ text: systemInstruction }] };
+  }
+
+  try {
+    const { upstream, data, usedModel } = await callUpstreamGeminiWithFallback(
+      model,
+      TEXT_FALLBACK_MODELS,
+      payload
+    );
+    if (!upstream.ok) {
+      res.status(upstream.status).json({ error: data.error?.message || "Upstream Gemini error" });
+      return;
+    }
+    const text =
+      (data.candidates as Array<{ content?: { parts?: Array<{ text?: string }> } }> | undefined)
+        ?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+    res.json({ ok: true, model: usedModel, text });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : "AI gateway error" });
+  }
+});
+
+app.post("/api/app/image", requireFirebaseAuth, async (req: AuthedRequest, res) => {
+  const uid = req.firebaseUser!.uid;
+  const userSnap = await db.collection("users").doc(uid).get();
+  if (userSnap.exists && userSnap.data()?.suspended === true) {
+    res.status(403).json({ error: "Account suspended" });
+    return;
+  }
+
+  const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+  const imageBase64 = typeof req.body?.imageBase64 === "string" ? req.body.imageBase64.trim() : "";
+  const imageMimeType =
+    typeof req.body?.imageMimeType === "string" && req.body.imageMimeType.trim()
+      ? req.body.imageMimeType.trim()
+      : "image/jpeg";
+
+  if (!prompt) {
+    res.status(400).json({ error: "prompt is required" });
+    return;
+  }
+
+  const parts: Array<Record<string, unknown>> = [];
+  if (imageBase64) {
+    parts.push({ inlineData: { mimeType: imageMimeType, data: imageBase64 } });
+  }
+  parts.push({ text: prompt });
+
+  try {
+    const { upstream, data, usedModel } = await callUpstreamGeminiWithFallback(
+      "gemini-nano-banana-2.1",
+      IMAGE_FALLBACK_MODELS,
+      {
+        contents: [{ role: "user", parts }],
+        generationConfig: { responseModalities: ["IMAGE", "TEXT"] },
+      }
+    );
+    if (!upstream.ok) {
+      res.status(upstream.status).json({ error: data.error?.message || "Upstream image error" });
+      return;
+    }
+    const imagePart = (
+      data.candidates as
+        | Array<{ content?: { parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> } }>
+        | undefined
+    )?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    if (!imagePart?.inlineData?.data) {
+      res.status(502).json({ error: "No image returned by upstream Gemini model." });
+      return;
+    }
+    res.json({
+      ok: true,
+      model: usedModel,
+      b64_json: imagePart.inlineData.data,
+      mime_type: imagePart.inlineData.mimeType || "image/png",
+    });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : "Image gateway error" });
   }
 });
 

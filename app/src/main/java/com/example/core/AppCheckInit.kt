@@ -13,6 +13,8 @@ private const val TAG = "AppCheckInit"
 private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
 private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store."
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
+private const val META_PREFS_NAME = "ahxan_appcheck_meta"
+private const val KEY_TRUSTED_INTENT_TOKEN = "trusted_intent_debug_token"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
 fun configureAppCheck(context: Context, intent: Intent?) {
@@ -23,19 +25,19 @@ fun configureAppCheck(context: Context, intent: Intent?) {
 
         if (BuildConfig.DEBUG) {
             val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
-            if (!debugToken.isNullOrEmpty()) {
+            if (!debugToken.isNullOrBlank()) {
                 val persistenceKey = FirebaseApp.getInstance().persistenceKey
-                val prefs = context.getSharedPreferences(
+                val debugPrefs = context.getSharedPreferences(
                     "$DEBUG_STORE_PREFIX$persistenceKey",
                     Context.MODE_PRIVATE
                 )
                 // Synchronous commit() ensures DebugAppCheckProviderFactory reads the token immediately.
-                prefs.edit()
-                    .putString(DEBUG_SECRET_KEY, debugToken)
+                debugPrefs.edit()
+                    .putString(DEBUG_SECRET_KEY, debugToken.trim())
                     .commit()
-                Log.d(TAG, "App Check debug secret configured successfully.")
+                Log.d(TAG, "App Check debug secret configured from launch intent.")
             } else {
-                Log.w(TAG, "No debug token found in Intent extra.")
+                Log.w(TAG, "No FIREBASE_APPCHECK_DEBUG_TOKEN in launch intent; using default DebugAppCheckProviderFactory.")
             }
 
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
@@ -56,10 +58,10 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     )
                     Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
                 } else {
-                    Log.e(TAG, "recaptcha_site_key resource string is blank.")
+                    Log.e(TAG, "recaptcha_site_key string resource is blank.")
                 }
             } else {
-                Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+                Log.e(TAG, "recaptcha_site_key string resource missing.")
             }
         }
     } catch (e: Exception) {

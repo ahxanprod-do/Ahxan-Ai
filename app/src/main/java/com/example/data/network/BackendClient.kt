@@ -48,9 +48,9 @@ data class ApiPlaygroundResult(
 
 class BackendClient {
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -294,6 +294,104 @@ class BackendClient {
                     return@withContext Result.failure(IllegalStateException(msg))
                 }
                 Result.success(json?.optInt("resetCount", 0) ?: 0)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun generateAppAiReply(
+        baseUrl: String,
+        firebaseIdToken: String,
+        modelId: String,
+        systemInstruction: String,
+        historyPairs: List<Pair<String, String>>,
+        prompt: String,
+        imageBase64: String? = null,
+        imageMimeType: String = "image/jpeg"
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val cleanBase = normalizeBaseUrl(baseUrl)
+            val historyArray = JSONArray()
+            historyPairs.forEach { (role, text) ->
+                if (text.isNotBlank()) {
+                    historyArray.put(JSONObject().apply {
+                        put("role", role)
+                        put("text", text)
+                    })
+                }
+            }
+            val payload = JSONObject().apply {
+                put("model", modelId)
+                put("systemInstruction", systemInstruction)
+                put("history", historyArray)
+                put("prompt", prompt)
+                if (!imageBase64.isNullOrBlank()) {
+                    put("imageBase64", imageBase64)
+                    put("imageMimeType", imageMimeType)
+                }
+            }.toString()
+            val req = Request.Builder()
+                .url("$cleanBase/api/app/generate")
+                .addHeader("Authorization", "Bearer $firebaseIdToken")
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { res ->
+                val raw = res.body?.string().orEmpty()
+                val json = runCatching { JSONObject(raw) }.getOrNull()
+                if (!res.isSuccessful) {
+                    val msg = if (res.code == 404) {
+                        "Backend AI endpoint (/api/app/generate) not deployed yet on $cleanBase. Push & redeploy Render backend."
+                    } else {
+                        json?.optString("error")?.ifBlank { null } ?: "Backend AI HTTP ${res.code}"
+                    }
+                    return@withContext Result.failure(IllegalStateException(msg))
+                }
+                Result.success(json?.optString("text").orEmpty())
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun generateAppAiImage(
+        baseUrl: String,
+        firebaseIdToken: String,
+        prompt: String,
+        imageBase64: String? = null,
+        imageMimeType: String = "image/jpeg"
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        try {
+            val cleanBase = normalizeBaseUrl(baseUrl)
+            val payload = JSONObject().apply {
+                put("prompt", prompt)
+                if (!imageBase64.isNullOrBlank()) {
+                    put("imageBase64", imageBase64)
+                    put("imageMimeType", imageMimeType)
+                }
+            }.toString()
+            val req = Request.Builder()
+                .url("$cleanBase/api/app/image")
+                .addHeader("Authorization", "Bearer $firebaseIdToken")
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { res ->
+                val raw = res.body?.string().orEmpty()
+                val json = runCatching { JSONObject(raw) }.getOrNull()
+                if (!res.isSuccessful) {
+                    val msg = if (res.code == 404) {
+                        "Backend Image endpoint (/api/app/image) not deployed yet on $cleanBase. Push & redeploy Render backend."
+                    } else {
+                        json?.optString("error")?.ifBlank { null } ?: "Backend Image HTTP ${res.code}"
+                    }
+                    return@withContext Result.failure(IllegalStateException(msg))
+                }
+                val b64 = json?.optString("b64_json").orEmpty()
+                if (b64.isBlank()) {
+                    return@withContext Result.failure(IllegalStateException("Backend returned empty image data."))
+                }
+                val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                Result.success(bytes)
             }
         } catch (e: Exception) {
             Result.failure(e)

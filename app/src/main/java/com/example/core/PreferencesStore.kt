@@ -31,7 +31,7 @@ class PreferencesStore(private val context: Context) {
     val backendUrl: Flow<String> = context.ahxanDataStore.data.map { prefs ->
         val configured = prefs[Keys.BACKEND_URL]
         if (!configured.isNullOrBlank()) configured
-        else BuildConfig.AHXAN_BACKEND_URL.ifBlank { "http://10.0.2.2:8787" }
+        else BuildConfig.AHXAN_BACKEND_URL.ifBlank { "https://ahxanai-backend.onrender.com" }
     }
 
     suspend fun setOnboardingDone(done: Boolean) {

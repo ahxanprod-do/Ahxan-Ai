@@ -32,9 +32,11 @@ import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material3.AlertDialog
@@ -79,6 +81,8 @@ fun ChatScreen(
     viewModel: ChatViewModel,
     models: List<AiModelConfig>,
     creditsBalance: Long,
+    isDarkTheme: Boolean,
+    onToggleTheme: () -> Unit,
     initialPrompt: String?,
     onInitialPromptConsumed: () -> Unit
 ) {
@@ -177,6 +181,7 @@ fun ChatScreen(
                 Text(
                     text = activeTitle,
                     style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onBackground,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -188,16 +193,34 @@ fun ChatScreen(
             }
             Row {
                 IconButton(
+                    onClick = onToggleTheme,
+                    modifier = Modifier.testTag("chat_theme_toggle")
+                ) {
+                    Icon(
+                        imageVector = if (isDarkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                        contentDescription = if (isDarkTheme) "Switch to Light Mode" else "Switch to Dark Mode",
+                        tint = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+                IconButton(
                     onClick = { showHistorySheet = true },
                     modifier = Modifier.testTag("chat_history_button")
                 ) {
-                    Icon(Icons.Rounded.History, contentDescription = "Chat history")
+                    Icon(
+                        imageVector = Icons.Rounded.History,
+                        contentDescription = "Chat history",
+                        tint = MaterialTheme.colorScheme.onBackground
+                    )
                 }
                 IconButton(
                     onClick = { viewModel.startNewConversation() },
                     modifier = Modifier.testTag("chat_new_button")
                 ) {
-                    Icon(Icons.Rounded.AddComment, contentDescription = "New conversation")
+                    Icon(
+                        imageVector = Icons.Rounded.AddComment,
+                        contentDescription = "New conversation",
+                        tint = MaterialTheme.colorScheme.onBackground
+                    )
                 }
             }
         }
@@ -312,6 +335,7 @@ fun ChatScreen(
                                     Icon(
                                         imageVector = Icons.Rounded.ContentCopy,
                                         contentDescription = "Copy response",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
@@ -325,6 +349,7 @@ fun ChatScreen(
                                         Icon(
                                             imageVector = Icons.Rounded.Refresh,
                                             contentDescription = "Regenerate response",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.size(16.dp)
                                         )
                                     }
@@ -333,7 +358,11 @@ fun ChatScreen(
                         }
                         Spacer(Modifier.height(8.dp))
                         if (isUser) {
-                            Text(text = msg.text, style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                text = msg.text,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
                         } else {
                             MarkdownRichText(markdown = msg.text)
                         }
@@ -401,7 +430,11 @@ fun ChatScreen(
                     },
                     modifier = Modifier.testTag("chat_attach_image_button")
                 ) {
-                    Icon(Icons.Rounded.AttachFile, contentDescription = "Attach image")
+                    Icon(
+                        imageVector = Icons.Rounded.AttachFile,
+                        contentDescription = "Attach image",
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
                 }
                 OutlinedTextField(
                     value = inputText,

@@ -1,7 +1,10 @@
 package com.example.data.ai
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
 import android.util.Log
+import com.example.data.network.BackendClient
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -15,18 +18,22 @@ import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
+import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeout
+import java.io.ByteArrayOutputStream
 
 private const val TAG = "AiLogicRepository"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 private const val IMAGE_TIMEOUT_MS = 60_000L
+private const val BACKEND_AI_TIMEOUT_MS = 65_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -42,7 +49,12 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "deadline exceeded"
 )
 
-class AiLogicRepository {
+class AiLogicRepository(
+    private val backendClient: BackendClient? = null,
+    private val firebaseAuth: FirebaseAuth? = null
+) {
+    @Volatile
+    var backendBaseUrl: String = "https://ahxanai-backend.onrender.com"
 
     private fun buildTextModel(modelName: String, systemPrompt: String?): GenerativeModel {
         val level = when (modelName) {
@@ -84,6 +96,52 @@ class AiLogicRepository {
                 TRANSIENT_SERVER_ERROR_PHRASES.any { it in message }
         }
         return false
+    }
+
+    private fun isAppCheckFailure(t: Throwable): Boolean {
+        return generateSequence(t) { it.cause }.any { err ->
+            val msg = err.message.orEmpty().lowercase()
+            "app check" in msg || "appcheck" in msg || "attestation" in msg
+        }
+    }
+
+    private fun encodeBitmapToJpegBase64(bitmap: Bitmap?): String? {
+        if (bitmap == null) return null
+        val stream = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 85, stream)
+        return Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
+    }
+
+    private suspend fun getFirebaseIdTokenOrThrow(): String {
+        val user = firebaseAuth?.currentUser
+            ?: throw IllegalStateException("Please sign in with Google to use AI.")
+        return user.getIdToken(false).await().token
+            ?: throw IllegalStateException("Could not obtain Firebase auth token.")
+    }
+
+    private suspend fun callBackendTextFallback(
+        modelId: String,
+        systemPrompt: String,
+        historyPairs: List<Pair<String, String>>,
+        prompt: String,
+        attachedBitmap: Bitmap?
+    ): String {
+        val client = backendClient
+            ?: throw IllegalStateException("Backend client unavailable for App Check fallback.")
+        val token = getFirebaseIdTokenOrThrow()
+        val imgB64 = encodeBitmapToJpegBase64(attachedBitmap)
+        return withTimeout(BACKEND_AI_TIMEOUT_MS) {
+            client.generateAppAiReply(
+                baseUrl = backendBaseUrl,
+                firebaseIdToken = token,
+                modelId = modelId,
+                systemInstruction = systemPrompt,
+                historyPairs = historyPairs,
+                prompt = prompt,
+                imageBase64 = imgB64,
+                imageMimeType = "image/jpeg"
+            ).getOrThrow()
+        }
     }
 
     private suspend fun <T> runWithFallback(
@@ -155,15 +213,34 @@ class AiLogicRepository {
         }
 
         val accumulated = StringBuilder()
-        runWithFallback(modelId, systemPrompt) { model ->
-            accumulated.clear()
-            val chat = model.startChat(history = historyContent)
-            chat.sendMessageStream(turnContent).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    accumulated.append(delta)
-                    emit(accumulated.toString())
+        try {
+            runWithFallback(modelId, systemPrompt) { model ->
+                accumulated.clear()
+                val chat = model.startChat(history = historyContent)
+                chat.sendMessageStream(turnContent).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        accumulated.append(delta)
+                        emit(accumulated.toString())
+                    }
                 }
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
+            if (isAppCheckFailure(e) && backendClient != null && firebaseAuth?.currentUser != null) {
+                Log.w(TAG, "App Check rejected client; routing chat via authenticated backend", e)
+                val fallbackReply = callBackendTextFallback(
+                    modelId = modelId,
+                    systemPrompt = systemPrompt,
+                    historyPairs = historyPairs,
+                    prompt = userMessage.ifBlank { "Analyze the attached image." },
+                    attachedBitmap = attachedBitmap
+                )
+                if (fallbackReply.isNotBlank()) {
+                    emit(fallbackReply)
+                }
+            } else {
+                throw e
             }
         }
     }
@@ -179,14 +256,33 @@ class AiLogicRepository {
             text(userPrompt)
         }
         val accumulated = StringBuilder()
-        runWithFallback(modelId, systemPrompt) { model ->
-            accumulated.clear()
-            model.generateContentStream(promptContent).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    accumulated.append(delta)
-                    emit(accumulated.toString())
+        try {
+            runWithFallback(modelId, systemPrompt) { model ->
+                accumulated.clear()
+                model.generateContentStream(promptContent).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        accumulated.append(delta)
+                        emit(accumulated.toString())
+                    }
                 }
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
+            if (isAppCheckFailure(e) && backendClient != null && firebaseAuth?.currentUser != null) {
+                Log.w(TAG, "App Check rejected client; routing tool via authenticated backend", e)
+                val fallbackReply = callBackendTextFallback(
+                    modelId = modelId,
+                    systemPrompt = systemPrompt,
+                    historyPairs = emptyList(),
+                    prompt = userPrompt,
+                    attachedBitmap = attachedBitmap
+                )
+                if (fallbackReply.isNotBlank()) {
+                    emit(fallbackReply)
+                }
+            } else {
+                throw e
             }
         }
     }
@@ -198,29 +294,67 @@ class AiLogicRepository {
     ): String {
         val historyContent = normalizeChatHistory(transcriptHistory)
         val sys = "You are AhxanAI Voice Assistant. Respond conversationally, clearly, and concisely in plain spoken prose without markdown symbols or asterisks so text-to-speech reads naturally."
-        val response = runWithFallback(modelId, sys) { model ->
-            val chat = model.startChat(history = historyContent)
-            chat.sendMessage(spokenText)
+        return try {
+            val response = runWithFallback(modelId, sys) { model ->
+                val chat = model.startChat(history = historyContent)
+                chat.sendMessage(spokenText)
+            }
+            response.text?.trim().orEmpty()
+        } catch (e: Exception) {
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
+            if (isAppCheckFailure(e) && backendClient != null && firebaseAuth?.currentUser != null) {
+                Log.w(TAG, "App Check rejected client; routing voice query via authenticated backend", e)
+                callBackendTextFallback(
+                    modelId = modelId,
+                    systemPrompt = sys,
+                    historyPairs = transcriptHistory,
+                    prompt = spokenText,
+                    attachedBitmap = null
+                ).trim()
+            } else {
+                throw e
+            }
         }
-        return response.text?.trim().orEmpty()
     }
 
     suspend fun generateImage(prompt: String, referenceBitmap: Bitmap? = null): Bitmap {
-        return withTimeout(IMAGE_TIMEOUT_MS) {
-            val response = if (referenceBitmap != null) {
-                imageModel.generateContent(
-                    content {
-                        image(referenceBitmap)
-                        text(prompt)
-                    }
-                )
-            } else {
-                imageModel.generateContent(prompt)
+        return try {
+            withTimeout(IMAGE_TIMEOUT_MS) {
+                val response = if (referenceBitmap != null) {
+                    imageModel.generateContent(
+                        content {
+                            image(referenceBitmap)
+                            text(prompt)
+                        }
+                    )
+                } else {
+                    imageModel.generateContent(prompt)
+                }
+                val imagePart = response.candidates.firstOrNull()
+                    ?.content?.parts?.filterIsInstance<ImagePart>()
+                    ?.firstOrNull()
+                imagePart?.image ?: throw IllegalStateException("No image was returned by the model.")
             }
-            val imagePart = response.candidates.firstOrNull()
-                ?.content?.parts?.filterIsInstance<ImagePart>()
-                ?.firstOrNull()
-            imagePart?.image ?: throw IllegalStateException("No image was returned by the model.")
+        } catch (e: Exception) {
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
+            if (isAppCheckFailure(e) && backendClient != null && firebaseAuth?.currentUser != null) {
+                Log.w(TAG, "App Check rejected client; routing image generation via authenticated backend", e)
+                val token = getFirebaseIdTokenOrThrow()
+                val refB64 = encodeBitmapToJpegBase64(referenceBitmap)
+                val bytes = withTimeout(BACKEND_AI_TIMEOUT_MS) {
+                    backendClient.generateAppAiImage(
+                        baseUrl = backendBaseUrl,
+                        firebaseIdToken = token,
+                        prompt = prompt,
+                        imageBase64 = refB64,
+                        imageMimeType = "image/jpeg"
+                    ).getOrThrow()
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    ?: throw IllegalStateException("Failed to decode generated image.")
+            } else {
+                throw e
+            }
         }
     }
 }
