@@ -24,6 +24,13 @@ sealed interface ToolExecutionState {
     data class Streaming(val text: String) : ToolExecutionState
     data class TextSuccess(val text: String) : ToolExecutionState
     data class ImageSuccess(val bitmap: Bitmap, val prompt: String) : ToolExecutionState
+    data class VideoSuccess(
+        val videoBytes: ByteArray,
+        val prompt: String,
+        val model: String,
+        val videoUsed: Long,
+        val videoLimit: Long
+    ) : ToolExecutionState
     data class Error(val message: String) : ToolExecutionState
 }
 
@@ -78,7 +85,24 @@ class ToolsViewModel(
                         toolName = tool.name,
                         promptPreview = cleanPrompt,
                         outputPreview = "[Generated Image 1024x1024]",
-                        modelId = "gemini-nano-banana-2.1",
+                        modelId = "hf/FLUX.1-schnell",
+                        creditsUsed = creditCost
+                    )
+                } else if (tool.mode == ToolMode.VIDEO_GEN) {
+                    val videoRes = aiRepo.generateVideo(cleanPrompt, attachedBitmap)
+                    _executionState.value = ToolExecutionState.VideoSuccess(
+                        videoBytes = videoRes.videoBytes,
+                        prompt = cleanPrompt.ifBlank { "[Image-to-Video]" },
+                        model = videoRes.model,
+                        videoUsed = videoRes.videoUsed,
+                        videoLimit = videoRes.videoLimit
+                    )
+                    firestoreRepo.recordToolRun(
+                        toolId = tool.toolId,
+                        toolName = tool.name,
+                        promptPreview = cleanPrompt.ifBlank { "[Image-to-Video]" },
+                        outputPreview = "[Generated AI Video MP4 (${videoRes.videoUsed}/${videoRes.videoLimit})]",
+                        modelId = videoRes.model,
                         creditsUsed = creditCost
                     )
                 } else {

@@ -17,6 +17,11 @@ private const val META_PREFS_NAME = "ahxan_appcheck_meta"
 private const val KEY_TRUSTED_INTENT_TOKEN = "trusted_intent_debug_token"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
+object AppCheckState {
+    @Volatile
+    var hasIntentDebugToken: Boolean = false
+}
+
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
         if (FirebaseApp.getApps(context).isEmpty()) {
@@ -26,6 +31,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         if (BuildConfig.DEBUG) {
             val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
             if (!debugToken.isNullOrBlank()) {
+                AppCheckState.hasIntentDebugToken = true
                 val persistenceKey = FirebaseApp.getInstance().persistenceKey
                 val debugPrefs = context.getSharedPreferences(
                     "$DEBUG_STORE_PREFIX$persistenceKey",
@@ -37,6 +43,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     .commit()
                 Log.d(TAG, "App Check debug secret configured from launch intent.")
             } else {
+                AppCheckState.hasIntentDebugToken = false
                 Log.w(TAG, "No FIREBASE_APPCHECK_DEBUG_TOKEN in launch intent; using default DebugAppCheckProviderFactory.")
             }
 

@@ -139,7 +139,9 @@ app.get("/health", (_req, res) => {
     payzapiConfigured: Boolean(PAYZAPI_API_KEY && PAYZAPI_API_KEY !== "YOUR_NEW_API_KEY"),
     upstreamAiConfigured: Boolean(GEMINI_API_KEY && GEMINI_API_KEY !== "YOUR_SERVER_GEMINI_API_KEY"),
     hfImageConfigured: Boolean(HF_TOKEN && HF_TOKEN !== "YOUR_HUGGINGFACE_TOKEN"),
+    hfVideoConfigured: true,
     freeImageFallbackEnabled: true,
+    streamingChatEnabled: true,
   });
 });
 
@@ -286,6 +288,19 @@ const resolvedModelCache = new Map<string, string>();
 let cachedAvailableImageModels: { expiresAt: number; models: string[] } | null = null;
 let geminiImageBlockedUntil = 0;
 
+// Short-lived user suspension cache (60s) to eliminate repeat Firestore lookups on fast chat turns
+const userStatusCache = new Map<string, { suspended: boolean; expiresAt: number }>();
+async function isUserSuspendedFast(uid: string): Promise<boolean> {
+  const cached = userStatusCache.get(uid);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.suspended;
+  }
+  const snap = await db.collection("users").doc(uid).get();
+  const suspended = snap.exists && snap.data()?.suspended === true;
+  userStatusCache.set(uid, { suspended, expiresAt: Date.now() + 60_000 });
+  return suspended;
+}
+
 async function callUpstreamGemini(modelId: string, payload: unknown): Promise<globalThis.Response> {
   if (!GEMINI_API_KEY || GEMINI_API_KEY === "YOUR_SERVER_GEMINI_API_KEY") {
     throw new Error("Server GEMINI_API_KEY is not configured.");
@@ -423,30 +438,33 @@ app.post("/api/v1/chat/completions", async (req, res) => {
   }
 });
 
-async function enrichImagePromptWithVision(
+async function prepareVisualPrompt(
   prompt: string,
+  mode: "image" | "video",
   imageBase64?: string,
   imageMimeType?: string
 ): Promise<string> {
-  if (!imageBase64 || !GEMINI_API_KEY || GEMINI_API_KEY === "YOUR_SERVER_GEMINI_API_KEY") {
+  if (!GEMINI_API_KEY || GEMINI_API_KEY === "YOUR_SERVER_GEMINI_API_KEY") {
     return prompt;
   }
   try {
+    const parts: Array<Record<string, unknown>> = [];
+    if (imageBase64) {
+      parts.push({ inlineData: { mimeType: imageMimeType || "image/jpeg", data: imageBase64 } });
+      parts.push({
+        text: `Analyze this reference image and combine its subject, colors, and style with the user's ${mode} request (translate Hinglish/Hindi/Urdu to clear English if needed): "${prompt}". Return ONLY one vivid, concise English ${mode}-generation prompt (max 70 words). No quotes or commentary.`,
+      });
+    } else {
+      parts.push({
+        text: `Convert this user ${mode} request (which may be in Hinglish, Hindi, Urdu, or short English) into one clear, accurate English ${mode}-generation prompt. Preserve any requested text/names literally (e.g. "hii ka image banao" -> bold stylish 3D typography artwork of the word "HII"). Add cinematic lighting & detail without inventing unrelated people or subjects. Request: "${prompt}". Return ONLY the English prompt (max 60 words).`,
+      });
+    }
+
     const { upstream, data } = await callUpstreamGeminiWithFallback(
-      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite",
       TEXT_FALLBACK_MODELS,
       {
-        contents: [
-          {
-            role: "user",
-            parts: [
-              { inlineData: { mimeType: imageMimeType || "image/jpeg", data: imageBase64 } },
-              {
-                text: `Analyze this reference image and combine its visual subject, colors, composition, and style with the user's request: "${prompt}". Return ONLY one concise, vivid English image-generation prompt (max 70 words).`,
-              },
-            ],
-          },
-        ],
+        contents: [{ role: "user", parts }],
         generationConfig: { thinkingConfig: { thinkingBudget: 0 } },
       }
     );
@@ -455,51 +473,179 @@ async function enrichImagePromptWithVision(
         (data.candidates as Array<{ content?: { parts?: Array<{ text?: string }> } }> | undefined)
           ?.[0]?.content?.parts?.map((p) => p.text || "").join("").trim() || "";
       if (enriched) {
-        return enriched.slice(0, 400);
+        return enriched.replace(/^["']|["']$/g, "").slice(0, 400);
       }
     }
   } catch {
-    // Fall back to original user prompt if vision enrichment fails
+    // Fall back to original prompt if translation/enrichment fails
   }
   return prompt;
 }
 
-async function generateViaHuggingFace(
+function hfHeaders(json = true): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (json) headers["Content-Type"] = "application/json";
+  if (HF_TOKEN && HF_TOKEN !== "YOUR_HUGGINGFACE_TOKEN") {
+    headers["Authorization"] = `Bearer ${HF_TOKEN}`;
+  }
+  return headers;
+}
+
+async function callGradioSpace(
+  host: string,
+  endpoint: string,
+  data: unknown[],
+  timeoutMs: number
+): Promise<unknown[]> {
+  const postRes = await fetch(`${host}/gradio_api/call/${endpoint}`, {
+    method: "POST",
+    headers: hfHeaders(true),
+    body: JSON.stringify({ data }),
+    signal: AbortSignal.timeout(25_000),
+  });
+  const postText = await postRes.text();
+  if (!postRes.ok) {
+    throw new Error(`Hugging Face Space POST HTTP ${postRes.status}`);
+  }
+  const postJson = JSON.parse(postText) as { event_id?: string };
+  if (!postJson.event_id) {
+    throw new Error("Hugging Face Space did not return event_id");
+  }
+
+  const sseRes = await fetch(`${host}/gradio_api/call/${endpoint}/${postJson.event_id}`, {
+    headers: hfHeaders(false),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const sseText = await sseRes.text();
+  if (!sseRes.ok) {
+    throw new Error(`Hugging Face Space stream HTTP ${sseRes.status}`);
+  }
+
+  const blocks = sseText.split(/\r?\n\r?\n/);
+  for (const block of blocks) {
+    const eventMatch = block.match(/^event:\s*(.+)$/m);
+    const dataMatch = block.match(/^data:\s*(.+)$/m);
+    const eventType = eventMatch?.[1]?.trim();
+    const rawData = dataMatch?.[1]?.trim();
+    if (eventType === "error") {
+      throw new Error(rawData || "Hugging Face Space generation failed");
+    }
+    if (eventType === "complete" && rawData) {
+      return JSON.parse(rawData) as unknown[];
+    }
+  }
+  throw new Error("Hugging Face Space completed without output data");
+}
+
+async function generateViaHuggingFaceImage(
   prompt: string
 ): Promise<{ model: string; b64_json: string; mime_type: string } | null> {
-  if (!HF_TOKEN || HF_TOKEN === "YOUR_HUGGINGFACE_TOKEN") return null;
-  const hfModels = [
-    "black-forest-labs/FLUX.1-schnell",
-    "stabilityai/stable-diffusion-xl-base-1.0",
+  const spaces = [
+    {
+      model: "hf/FLUX.1-schnell",
+      host: "https://black-forest-labs-flux-1-schnell.hf.space",
+      endpoint: "infer",
+      payload: [prompt, 0, true, 768, 768, 4],
+    },
+    {
+      model: "hf/FLUX.1-schnell-alt",
+      host: "https://evalstate-flux1-schnell.hf.space",
+      endpoint: "infer",
+      payload: [prompt, 0, true, 768, 768, 4],
+    },
   ];
-  for (const hfModel of hfModels) {
+
+  for (const sp of spaces) {
     try {
-      const hfRes = await fetch(`https://router.huggingface.co/hf-inference/models/${hfModel}`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${HF_TOKEN}`,
-          "Content-Type": "application/json",
-          Accept: "image/png",
-        },
-        body: JSON.stringify({ inputs: prompt }),
-        signal: AbortSignal.timeout(45_000),
+      const result = await callGradioSpace(sp.host, sp.endpoint, sp.payload, 75_000);
+      const first = result[0] as { url?: string; path?: string } | undefined;
+      const fileUrl =
+        first?.url || (first?.path ? `${sp.host}/gradio_api/file=${first.path}` : "");
+      if (!fileUrl) continue;
+
+      const fileRes = await fetch(fileUrl, {
+        headers: hfHeaders(false),
+        signal: AbortSignal.timeout(30_000),
       });
-      const contentType = (hfRes.headers.get("content-type") || "").toLowerCase();
-      if (hfRes.ok && contentType.startsWith("image/")) {
-        const buf = Buffer.from(await hfRes.arrayBuffer());
-        if (buf.length > 1000) {
-          return {
-            model: `hf/${hfModel}`,
-            b64_json: buf.toString("base64"),
-            mime_type: contentType.split(";")[0] || "image/png",
-          };
-        }
+      if (!fileRes.ok) continue;
+      const buf = Buffer.from(await fileRes.arrayBuffer());
+      if (buf.length > 1000) {
+        const ct = (fileRes.headers.get("content-type") || "").toLowerCase();
+        return {
+          model: sp.model,
+          b64_json: buf.toString("base64"),
+          mime_type: ct.startsWith("image/") ? ct.split(";")[0] : "image/webp",
+        };
       }
     } catch {
-      // Try next HF model or Pollinations fallback
+      // Try next HF Space or Pollinations fallback
     }
   }
   return null;
+}
+
+async function generateViaHuggingFaceVideo(params: {
+  prompt: string;
+  imageBase64?: string;
+  imageMimeType?: string;
+}): Promise<{ model: string; b64_json: string; mime_type: string }> {
+  const finalPrompt = await prepareVisualPrompt(
+    params.prompt,
+    "video",
+    params.imageBase64,
+    params.imageMimeType
+  );
+  const negPrompt = "worst quality, inconsistent motion, blurry, jittery, distorted";
+  const videoSpaces = [
+    {
+      model: "hf/LTX-Video-Distilled",
+      host: "https://lightricks-ltx-video-distilled.hf.space",
+      endpoint: "text_to_video",
+      payload: [finalPrompt, negPrompt, null, null, 512, 704, "text-to-video", 2, 9, 42, true, 1, true],
+    },
+    {
+      model: "hf/LTX-Video-ZeroGPU",
+      host: "https://deeprat-ltx-video-zerogpu-optimized.hf.space",
+      endpoint: "text_to_video",
+      payload: [finalPrompt, negPrompt, null, null, 512, 704, "text-to-video", 2, 9, 42, true, 1, true, false],
+    },
+  ];
+
+  let lastErr = "Hugging Face AI Video servers are busy. Please retry in a moment.";
+  for (const sp of videoSpaces) {
+    try {
+      const result = await callGradioSpace(sp.host, sp.endpoint, sp.payload, 110_000);
+      const first = result[0] as
+        | { video?: { url?: string; path?: string }; url?: string; path?: string }
+        | undefined;
+      const fileUrl =
+        first?.video?.url ||
+        first?.url ||
+        (first?.video?.path ? `${sp.host}/gradio_api/file=${first.video.path}` : "");
+      if (!fileUrl) continue;
+
+      const fileRes = await fetch(fileUrl, {
+        headers: hfHeaders(false),
+        signal: AbortSignal.timeout(45_000),
+      });
+      if (!fileRes.ok) {
+        lastErr = `Video download failed (HTTP ${fileRes.status})`;
+        continue;
+      }
+      const buf = Buffer.from(await fileRes.arrayBuffer());
+      if (buf.length > 5000) {
+        const ct = (fileRes.headers.get("content-type") || "").toLowerCase();
+        return {
+          model: sp.model,
+          b64_json: buf.toString("base64"),
+          mime_type: ct.startsWith("video/") ? ct.split(";")[0] : "video/mp4",
+        };
+      }
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : lastErr;
+    }
+  }
+  throw new Error(lastErr);
 }
 
 async function generateViaPollinations(
@@ -510,11 +656,11 @@ async function generateViaPollinations(
     { width: 768, height: 768, seed: Math.floor(Math.random() * 1_000_000) },
     { width: 512, height: 512, seed: Math.floor(Math.random() * 1_000_000) },
   ];
-  let lastError = "Pollinations free image service is temporarily busy.";
+  let lastError = "Free image service is temporarily busy.";
 
   for (const cfg of attempts) {
     try {
-      const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=${cfg.width}&height=${cfg.height}&nologo=true&seed=${cfg.seed}`;
+      const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=${cfg.width}&height=${cfg.height}&model=flux&nologo=true&seed=${cfg.seed}`;
       const res = await fetch(url, {
         headers: {
           "User-Agent": "AhxanAI-Lab-Backend/1.0",
@@ -533,7 +679,7 @@ async function generateViaPollinations(
           };
         }
       }
-      lastError = `Free image provider returned HTTP ${res.status}`;
+      lastError = `Free image provider unavailable (HTTP ${res.status})`;
     } catch (err) {
       lastError = err instanceof Error ? err.message : "Free image generation timed out";
     }
@@ -625,8 +771,8 @@ async function generateImageWithProviders(params: {
     geminiImageBlockedUntil = Date.now() + 30 * 60 * 1000;
   }
 
-  const finalPrompt = await enrichImagePromptWithVision(prompt, imageBase64, imageMimeType);
-  const hfResult = await generateViaHuggingFace(finalPrompt);
+  const finalPrompt = await prepareVisualPrompt(prompt, "image", imageBase64, imageMimeType);
+  const hfResult = await generateViaHuggingFaceImage(finalPrompt);
   if (hfResult) {
     return hfResult;
   }
@@ -762,18 +908,16 @@ app.post("/api/v1/audio/transcriptions", async (req, res) => {
 // 1B. AUTHENTICATED IN-APP AI GATEWAY (/api/app/*)
 //     Used as fallback when Firebase App Check rejects sideloaded APK builds.
 // ============================================================================
-app.post("/api/app/generate", requireFirebaseAuth, async (req: AuthedRequest, res) => {
-  const uid = req.firebaseUser!.uid;
-  const userSnap = await db.collection("users").doc(uid).get();
-  if (userSnap.exists && userSnap.data()?.suspended === true) {
-    res.status(403).json({ error: "Account suspended" });
-    return;
-  }
-
+function buildGeminiGeneratePayload(req: Request): {
+  model: string;
+  fastPayload: Record<string, unknown>;
+  plainPayload: Record<string, unknown>;
+  error?: string;
+} {
   const model =
     typeof req.body?.model === "string" && req.body.model.trim()
       ? req.body.model.trim()
-      : "gemini-4-hydrogen";
+      : "gemini-2.5-flash";
   const systemInstruction =
     typeof req.body?.systemInstruction === "string" ? req.body.systemInstruction.trim() : "";
   const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
@@ -785,8 +929,7 @@ app.post("/api/app/generate", requireFirebaseAuth, async (req: AuthedRequest, re
   const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
 
   if (!prompt && !imageBase64) {
-    res.status(400).json({ error: "prompt or imageBase64 is required" });
-    return;
+    return { model, fastPayload: {}, plainPayload: {}, error: "prompt or imageBase64 is required" };
   }
 
   const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
@@ -827,18 +970,132 @@ app.post("/api/app/generate", requireFirebaseAuth, async (req: AuthedRequest, re
     fastPayload.systemInstruction = { parts: [{ text: systemInstruction }] };
     plainPayload.systemInstruction = { parts: [{ text: systemInstruction }] };
   }
+  return { model, fastPayload, plainPayload };
+}
+
+app.post("/api/app/generate/stream", requireFirebaseAuth, async (req: AuthedRequest, res) => {
+  const uid = req.firebaseUser!.uid;
+  if (await isUserSuspendedFast(uid)) {
+    res.status(403).json({ error: "Account suspended" });
+    return;
+  }
+  const built = buildGeminiGeneratePayload(req);
+  if (built.error) {
+    res.status(400).json({ error: built.error });
+    return;
+  }
+  if (!GEMINI_API_KEY || GEMINI_API_KEY === "YOUR_SERVER_GEMINI_API_KEY") {
+    res.status(503).json({ error: "Server GEMINI_API_KEY is not configured." });
+    return;
+  }
+
+  const cachedModel = resolvedModelCache.get(built.model);
+  const candidates = Array.from(
+    new Set([cachedModel, built.model, ...TEXT_FALLBACK_MODELS].filter((m): m is string => Boolean(m)))
+  );
+
+  let selectedUpstream: globalThis.Response | null = null;
+  let usedModel = candidates[0] || "gemini-2.5-flash";
+  let lastErrorMsg = "Upstream Gemini streaming error";
+  let lastStatus = 502;
+
+  for (const candidate of candidates) {
+    const payloads = [built.fastPayload, built.plainPayload];
+    for (let i = 0; i < payloads.length; i += 1) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        candidate
+      )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(GEMINI_API_KEY)}`;
+      const upstream = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payloads[i]),
+      });
+      if (upstream.ok && upstream.body) {
+        selectedUpstream = upstream;
+        usedModel = candidate;
+        resolvedModelCache.set(built.model, candidate);
+        break;
+      }
+      const errBody = (await upstream.json().catch(() => ({}))) as { error?: { message?: string } };
+      lastStatus = upstream.status === 404 ? 502 : upstream.status;
+      if (errBody?.error?.message) lastErrorMsg = errBody.error.message;
+      if (upstream.status !== 400) break; // Only retry plainPayload on 400
+    }
+    if (selectedUpstream) break;
+  }
+
+  if (!selectedUpstream || !selectedUpstream.body) {
+    res.status(lastStatus).json({ error: lastErrorMsg });
+    return;
+  }
+
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+
+  const reader = selectedUpstream.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || "";
+
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr || jsonStr === "[DONE]") continue;
+        try {
+          const parsed = JSON.parse(jsonStr) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          };
+          const delta = parsed.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+          if (delta) {
+            res.write(`data: ${JSON.stringify({ delta, model: usedModel })}\n\n`);
+          }
+        } catch {
+          // Ignore partial/keepalive frames
+        }
+      }
+    }
+    res.write(`data: ${JSON.stringify({ done: true, model: usedModel })}\n\n`);
+    res.end();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Stream interrupted";
+    res.write(`data: ${JSON.stringify({ error: msg })}\n\n`);
+    res.end();
+  }
+});
+
+app.post("/api/app/generate", requireFirebaseAuth, async (req: AuthedRequest, res) => {
+  const uid = req.firebaseUser!.uid;
+  if (await isUserSuspendedFast(uid)) {
+    res.status(403).json({ error: "Account suspended" });
+    return;
+  }
+
+  const built = buildGeminiGeneratePayload(req);
+  if (built.error) {
+    res.status(400).json({ error: built.error });
+    return;
+  }
 
   try {
     let { upstream, data, usedModel } = await callUpstreamGeminiWithFallback(
-      model,
+      built.model,
       TEXT_FALLBACK_MODELS,
-      fastPayload
+      built.fastPayload
     );
     if (!upstream.ok && upstream.status === 400) {
       ({ upstream, data, usedModel } = await callUpstreamGeminiWithFallback(
-        model,
+        built.model,
         TEXT_FALLBACK_MODELS,
-        plainPayload
+        built.plainPayload
       ));
     }
     if (!upstream.ok) {
@@ -857,8 +1114,7 @@ app.post("/api/app/generate", requireFirebaseAuth, async (req: AuthedRequest, re
 
 app.post("/api/app/image", requireFirebaseAuth, async (req: AuthedRequest, res) => {
   const uid = req.firebaseUser!.uid;
-  const userSnap = await db.collection("users").doc(uid).get();
-  if (userSnap.exists && userSnap.data()?.suspended === true) {
+  if (await isUserSuspendedFast(uid)) {
     res.status(403).json({ error: "Account suspended" });
     return;
   }
@@ -892,6 +1148,103 @@ app.post("/api/app/image", requireFirebaseAuth, async (req: AuthedRequest, res) 
   }
 });
 
+const DEFAULT_VIDEO_LIMITS: Record<string, number> = {
+  free: 5,
+  starter: 25,
+  creator: 100,
+  pro: 300,
+  ultra: 1000,
+  enterprise: 5000,
+};
+
+app.post("/api/app/video", requireFirebaseAuth, async (req: AuthedRequest, res) => {
+  const uid = req.firebaseUser!.uid;
+  const userRef = db.collection("users").doc(uid);
+  const userSnap = await userRef.get();
+  if (!userSnap.exists) {
+    res.status(404).json({ error: "User profile not found" });
+    return;
+  }
+  const userData = userSnap.data()!;
+  if (userData.suspended === true) {
+    res.status(403).json({ error: "Account suspended" });
+    return;
+  }
+
+  const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+  const imageBase64 = typeof req.body?.imageBase64 === "string" ? req.body.imageBase64.trim() : "";
+  const imageMimeType =
+    typeof req.body?.imageMimeType === "string" && req.body.imageMimeType.trim()
+      ? req.body.imageMimeType.trim()
+      : "image/jpeg";
+  if (!prompt && !imageBase64) {
+    res.status(400).json({ error: "prompt is required" });
+    return;
+  }
+
+  const planId = String(userData.planId || "free").toLowerCase();
+  const plan = await resolvePlan(planId);
+  const videoLimit = Number(plan?.videoLimitPerMonth ?? DEFAULT_VIDEO_LIMITS[planId] ?? 5);
+  const videoUsed = Number(userData.videoGenerationsUsed ?? 0);
+  const creditCost = 10;
+  const currentCredits = Number(userData.creditsBalance ?? 0);
+
+  if (videoUsed >= videoLimit) {
+    res.status(403).json({
+      error: `Monthly AI Video limit reached (${videoUsed}/${videoLimit} used on ${planId.toUpperCase()} plan). Upgrade your plan for more videos.`,
+    });
+    return;
+  }
+  if (currentCredits < creditCost) {
+    res.status(402).json({
+      error: `Insufficient credits (${currentCredits} remaining, ${creditCost} required).`,
+    });
+    return;
+  }
+
+  try {
+    const generated = await generateViaHuggingFaceVideo({
+      prompt: prompt || "Animate this scene with smooth cinematic motion",
+      imageBase64: imageBase64 || undefined,
+      imageMimeType,
+    });
+
+    const txResult = await db.runTransaction(async (tx) => {
+      const freshSnap = await tx.get(userRef);
+      const fresh = freshSnap.data() || {};
+      const freshUsed = Number(fresh.videoGenerationsUsed ?? 0);
+      const freshCredits = Number(fresh.creditsBalance ?? 0);
+      if (freshUsed >= videoLimit) {
+        throw new Error(`Monthly AI Video limit reached (${freshUsed}/${videoLimit}).`);
+      }
+      if (freshCredits < creditCost) {
+        throw new Error(`Insufficient credits (${freshCredits} remaining).`);
+      }
+      const nextUsed = freshUsed + 1;
+      const nextCredits = freshCredits - creditCost;
+      tx.update(userRef, {
+        videoGenerationsUsed: nextUsed,
+        videoGenerationsLimit: videoLimit,
+        creditsBalance: nextCredits,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      return { videoUsed: nextUsed, creditsBalance: nextCredits };
+    });
+
+    res.json({
+      ok: true,
+      model: generated.model,
+      b64_json: generated.b64_json,
+      mime_type: generated.mime_type,
+      video_used: txResult.videoUsed,
+      video_limit: videoLimit,
+      credits_balance: txResult.creditsBalance,
+    });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : "AI Video gateway error" });
+  }
+});
+
 // ============================================================================
 // 2. PAYZAPI PAYMENT GATEWAY (NO WEBHOOKS — DIRECT /check & /verify)
 // ============================================================================
@@ -899,20 +1252,37 @@ const ALLOWED_PROVIDERS = new Set(["fampay", "paytm", "bharatpe", "binance"]);
 
 const DEFAULT_PLANS: Record<
   string,
-  { name: string; priceInr: number; creditsPerMonth: number; apiRequestsPerMonth: number; enabled: boolean }
+  {
+    name: string;
+    priceInr: number;
+    creditsPerMonth: number;
+    apiRequestsPerMonth: number;
+    videoLimitPerMonth: number;
+    enabled: boolean;
+  }
 > = {
-  starter: { name: "STARTER", priceInr: 99, creditsPerMonth: 1000, apiRequestsPerMonth: 1000, enabled: true },
-  creator: { name: "CREATOR", priceInr: 299, creditsPerMonth: 5000, apiRequestsPerMonth: 5000, enabled: true },
-  pro: { name: "PRO", priceInr: 799, creditsPerMonth: 20000, apiRequestsPerMonth: 20000, enabled: true },
-  ultra: { name: "ULTRA", priceInr: 1499, creditsPerMonth: 50000, apiRequestsPerMonth: 50000, enabled: true },
+  free: { name: "FREE", priceInr: 0, creditsPerMonth: 100, apiRequestsPerMonth: 100, videoLimitPerMonth: 5, enabled: true },
+  starter: { name: "STARTER", priceInr: 99, creditsPerMonth: 1000, apiRequestsPerMonth: 1000, videoLimitPerMonth: 25, enabled: true },
+  creator: { name: "CREATOR", priceInr: 299, creditsPerMonth: 5000, apiRequestsPerMonth: 5000, videoLimitPerMonth: 100, enabled: true },
+  pro: { name: "PRO", priceInr: 799, creditsPerMonth: 20000, apiRequestsPerMonth: 20000, videoLimitPerMonth: 300, enabled: true },
+  ultra: { name: "ULTRA", priceInr: 1499, creditsPerMonth: 50000, apiRequestsPerMonth: 50000, videoLimitPerMonth: 1000, enabled: true },
+  enterprise: { name: "ENTERPRISE", priceInr: 0, creditsPerMonth: 250000, apiRequestsPerMonth: 250000, videoLimitPerMonth: 5000, enabled: true },
 };
 
 async function resolvePlan(planId: string) {
   const planSnap = await db.collection("plans").doc(planId).get();
+  const fallback = DEFAULT_PLANS[planId];
   if (planSnap.exists) {
-    return planSnap.data()!;
+    const data = planSnap.data()!;
+    return {
+      ...fallback,
+      ...data,
+      videoLimitPerMonth: Number(
+        data.videoLimitPerMonth ?? DEFAULT_VIDEO_LIMITS[planId] ?? 5
+      ),
+    };
   }
-  return DEFAULT_PLANS[planId] || null;
+  return fallback || null;
 }
 
 async function activatePaidOrder(
@@ -925,9 +1295,11 @@ async function activatePaidOrder(
     if (!freshOrder.exists || freshOrder.data()?.status === "successful") {
       return; // Duplicate activation guard
     }
-    const plan = await resolvePlan(String(order.planId));
+    const planId = String(order.planId);
+    const plan = await resolvePlan(planId);
     const creditsToGrant = Number(plan?.creditsPerMonth ?? order.creditsToGrant ?? 0);
     const apiLimit = Number(plan?.apiRequestsPerMonth ?? 1000);
+    const videoLimit = Number(plan?.videoLimitPerMonth ?? DEFAULT_VIDEO_LIMITS[planId] ?? 25);
     const expiresAt = Timestamp.fromDate(new Date(Date.now() + 30 * 24 * 60 * 60 * 1000));
 
     tx.update(orderRef, {
@@ -935,11 +1307,13 @@ async function activatePaidOrder(
       updatedAt: FieldValue.serverTimestamp(),
     });
     tx.update(db.collection("users").doc(uid), {
-      planId: String(order.planId),
+      planId,
       creditsBalance: FieldValue.increment(creditsToGrant),
       monthlyCreditsLimit: creditsToGrant,
       apiRequestsLimit: apiLimit,
       apiRequestsUsed: 0,
+      videoGenerationsUsed: 0,
+      videoGenerationsLimit: videoLimit,
       subscriptionExpiresAt: expiresAt,
       lastCreditResetAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
@@ -1264,14 +1638,20 @@ app.post("/api/admin/monthly-reset", requireFirebaseAuth, requireAdmin, async (r
   const batch = db.batch();
   for (const userDoc of usersSnap.docs) {
     const u = userDoc.data();
-    const plan = plansMap.get(String(u.planId || "free"));
+    const userPlanId = String(u.planId || "free").toLowerCase();
+    const plan = plansMap.get(userPlanId);
     const credits = Number(plan?.creditsPerMonth ?? u.monthlyCreditsLimit ?? 100);
     const apiLimit = Number(plan?.apiRequestsPerMonth ?? u.apiRequestsLimit ?? 100);
+    const videoLimit = Number(
+      plan?.videoLimitPerMonth ?? DEFAULT_VIDEO_LIMITS[userPlanId] ?? 5
+    );
     batch.update(userDoc.ref, {
       creditsBalance: credits,
       monthlyCreditsLimit: credits,
       apiRequestsUsed: 0,
       apiRequestsLimit: apiLimit,
+      videoGenerationsUsed: 0,
+      videoGenerationsLimit: videoLimit,
       lastCreditResetAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     });

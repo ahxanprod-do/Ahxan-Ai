@@ -54,6 +54,8 @@ service cloud.firestore {
         data.preferredModelId is string && data.preferredModelId.size() >= 1 && data.preferredModelId.size() <= 80 &&
         (data.ttsVoiceRate is float || data.ttsVoiceRate is int) && data.ttsVoiceRate >= 0.5 && data.ttsVoiceRate <= 2.0 &&
         (data.ttsVoicePitch is float || data.ttsVoicePitch is int) && data.ttsVoicePitch >= 0.5 && data.ttsVoicePitch <= 2.0 &&
+        (!('videoGenerationsUsed' in data) || (data.videoGenerationsUsed is int && data.videoGenerationsUsed >= 0 && data.videoGenerationsUsed <= 1000000)) &&
+        (!('videoGenerationsLimit' in data) || (data.videoGenerationsLimit is int && data.videoGenerationsLimit >= 0 && data.videoGenerationsLimit <= 1000000)) &&
         (!('subscriptionExpiresAt' in data) || data.subscriptionExpiresAt is timestamp) &&
         (!('lastCreditResetAt' in data) || (data.lastCreditResetAt is timestamp && data.lastCreditResetAt <= request.time)) &&
         data.createdAt is timestamp && data.createdAt <= request.time &&
@@ -144,6 +146,7 @@ service cloud.firestore {
         data.priceInr is int && data.priceInr >= 0 && data.priceInr <= 1000000 &&
         data.creditsPerMonth is int && data.creditsPerMonth >= 0 && data.creditsPerMonth <= 10000000 &&
         data.apiRequestsPerMonth is int && data.apiRequestsPerMonth >= 0 && data.apiRequestsPerMonth <= 10000000 &&
+        (!('videoLimitPerMonth' in data) || (data.videoLimitPerMonth is int && data.videoLimitPerMonth >= 0 && data.videoLimitPerMonth <= 1000000)) &&
         data.maxApiKeys is int && data.maxApiKeys >= 0 && data.maxApiKeys <= 500 &&
         data.modelsLabel is string && data.modelsLabel.size() >= 1 && data.modelsLabel.size() <= 120 &&
         data.customPricing is bool &&
@@ -229,6 +232,7 @@ service cloud.firestore {
         incoming().keys().hasOnly([
           'userId', 'displayName', 'email', 'photoUrl', 'planId', 'creditsBalance',
           'monthlyCreditsLimit', 'apiRequestsUsed', 'apiRequestsLimit',
+          'videoGenerationsUsed', 'videoGenerationsLimit',
           'role', 'suspended', 'preferredTheme', 'preferredModelId',
           'ttsVoiceRate', 'ttsVoicePitch', 'lastCreditResetAt', 'createdAt', 'updatedAt'
         ]) &&

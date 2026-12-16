@@ -70,6 +70,7 @@ import com.example.core.PreferencesStore
 import com.example.core.configureAppCheck
 import com.example.data.ai.AiLogicRepository
 import com.example.data.firebase.FirestoreRepository
+import com.example.data.model.AhxanCatalog
 import com.example.data.model.AiToolSpec
 import com.example.data.network.BackendClient
 import com.example.ui.components.AuroraBackground
@@ -514,6 +515,9 @@ private fun AuthenticatedWorkspace(
                                     toolsConfig = toolsConfig,
                                     models = models,
                                     creditsBalance = userProfile?.creditsBalance ?: 0L,
+                                    videoUsed = userProfile?.videoGenerationsUsed ?: 0L,
+                                    videoLimit = userProfile?.videoGenerationsLimit
+                                        ?: AhxanCatalog.defaultVideoLimitForPlan(userProfile?.planId ?: "free"),
                                     selectedTool = selectedTool,
                                     onSelectTool = { selectedTool = it },
                                     onOpenChatbot = { activeTab = MainTab.CHAT }

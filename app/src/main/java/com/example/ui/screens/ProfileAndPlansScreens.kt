@@ -258,25 +258,39 @@ fun ProfileScreen(
                 )
 
                 Spacer(Modifier.height(14.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    ProfileStatBox(
-                        label = "API Calls",
-                        value = "${userProfile?.apiRequestsUsed ?: 0}/${userProfile?.apiRequestsLimit ?: 100}",
-                        modifier = Modifier.weight(1f)
-                    )
-                    ProfileStatBox(
-                        label = "API Keys",
-                        value = "$apiKeysCount",
-                        modifier = Modifier.weight(1f)
-                    )
-                    ProfileStatBox(
-                        label = "Chats",
-                        value = "$conversationsCount",
-                        modifier = Modifier.weight(1f)
-                    )
+                val videoLimit = userProfile?.videoGenerationsLimit
+                    ?: AhxanCatalog.defaultVideoLimitForPlan(userProfile?.planId ?: "free")
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        ProfileStatBox(
+                            label = "AI Videos",
+                            value = "${userProfile?.videoGenerationsUsed ?: 0}/$videoLimit",
+                            modifier = Modifier.weight(1f)
+                        )
+                        ProfileStatBox(
+                            label = "API Calls",
+                            value = "${userProfile?.apiRequestsUsed ?: 0}/${userProfile?.apiRequestsLimit ?: 100}",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        ProfileStatBox(
+                            label = "API Keys",
+                            value = "$apiKeysCount",
+                            modifier = Modifier.weight(1f)
+                        )
+                        ProfileStatBox(
+                            label = "Chats",
+                            value = "$conversationsCount",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(14.dp))
@@ -1168,13 +1182,21 @@ fun PlansAndPayzapiScreen(
                 }
 
                 Spacer(Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    PlanFeatureLine(label = "${plan.creditsPerMonth} credits/mo", modifier = Modifier.weight(1f))
-                    PlanFeatureLine(label = "${plan.apiRequestsPerMonth} API reqs/mo", modifier = Modifier.weight(1f))
-                    PlanFeatureLine(label = "${plan.maxApiKeys} API keys", modifier = Modifier.weight(1f))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        PlanFeatureLine(label = "${plan.creditsPerMonth} credits/mo", modifier = Modifier.weight(1f))
+                        PlanFeatureLine(label = "${plan.effectiveVideoLimit()} AI videos/mo", modifier = Modifier.weight(1f))
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        PlanFeatureLine(label = "${plan.apiRequestsPerMonth} API reqs/mo", modifier = Modifier.weight(1f))
+                        PlanFeatureLine(label = "${plan.maxApiKeys} API keys", modifier = Modifier.weight(1f))
+                    }
                 }
 
                 Spacer(Modifier.height(14.dp))

@@ -1,6 +1,9 @@
 package com.example.data.network
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -44,6 +47,14 @@ data class ApiPlaygroundResult(
     val statusCode: Int,
     val body: String,
     val latencyMs: Long
+)
+
+data class BackendVideoResult(
+    val videoBytes: ByteArray,
+    val model: String,
+    val videoUsed: Long,
+    val videoLimit: Long,
+    val creditsBalance: Long
 )
 
 class BackendClient {
@@ -402,6 +413,145 @@ class BackendClient {
                 }
                 val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
                 Result.success(bytes)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun streamAppAiReply(
+        baseUrl: String,
+        firebaseIdToken: String,
+        modelId: String,
+        systemInstruction: String,
+        historyPairs: List<Pair<String, String>>,
+        prompt: String,
+        imageBase64: String? = null,
+        imageMimeType: String = "image/jpeg"
+    ): Flow<String> = flow {
+        val cleanBase = normalizeBaseUrl(baseUrl)
+        val historyArray = JSONArray()
+        historyPairs.forEach { (role, text) ->
+            if (text.isNotBlank()) {
+                historyArray.put(JSONObject().apply {
+                    put("role", role)
+                    put("text", text)
+                })
+            }
+        }
+        val payload = JSONObject().apply {
+            put("model", modelId)
+            put("systemInstruction", systemInstruction)
+            put("history", historyArray)
+            put("prompt", prompt)
+            if (!imageBase64.isNullOrBlank()) {
+                put("imageBase64", imageBase64)
+                put("imageMimeType", imageMimeType)
+            }
+        }.toString()
+
+        val req = Request.Builder()
+            .url("$cleanBase/api/app/generate/stream")
+            .addHeader("Authorization", "Bearer $firebaseIdToken")
+            .addHeader("Accept", "text/event-stream")
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+
+        client.newCall(req).execute().use { res ->
+            if (res.code == 404) {
+                // Backward compatibility with older deployed backends without /stream
+                val fullReply = generateAppAiReply(
+                    baseUrl = baseUrl,
+                    firebaseIdToken = firebaseIdToken,
+                    modelId = modelId,
+                    systemInstruction = systemInstruction,
+                    historyPairs = historyPairs,
+                    prompt = prompt,
+                    imageBase64 = imageBase64,
+                    imageMimeType = imageMimeType
+                ).getOrThrow()
+                if (fullReply.isNotBlank()) emit(fullReply)
+                return@use
+            }
+            if (!res.isSuccessful) {
+                val rawErr = res.body?.string().orEmpty()
+                val jsonErr = runCatching { JSONObject(rawErr) }.getOrNull()
+                val msg = jsonErr?.optString("error")?.ifBlank { null } ?: "Backend AI HTTP ${res.code}"
+                throw IllegalStateException(msg)
+            }
+
+            val source = res.body?.source() ?: throw IllegalStateException("Empty stream body")
+            val accumulated = StringBuilder()
+            while (!source.exhausted()) {
+                val line = source.readUtf8Line() ?: break
+                if (!line.startsWith("data:")) continue
+                val dataStr = line.removePrefix("data:").trim()
+                if (dataStr.isBlank()) continue
+                val obj = runCatching { JSONObject(dataStr) }.getOrNull() ?: continue
+                val errMsg = obj.optString("error")
+                if (errMsg.isNotBlank()) {
+                    throw IllegalStateException(errMsg)
+                }
+                val delta = obj.optString("delta")
+                if (delta.isNotEmpty()) {
+                    accumulated.append(delta)
+                    emit(accumulated.toString())
+                }
+                if (obj.optBoolean("done", false)) break
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    suspend fun generateAppAiVideo(
+        baseUrl: String,
+        firebaseIdToken: String,
+        prompt: String,
+        imageBase64: String? = null,
+        imageMimeType: String = "image/jpeg"
+    ): Result<BackendVideoResult> = withContext(Dispatchers.IO) {
+        try {
+            val cleanBase = normalizeBaseUrl(baseUrl)
+            val payload = JSONObject().apply {
+                put("prompt", prompt)
+                if (!imageBase64.isNullOrBlank()) {
+                    put("imageBase64", imageBase64)
+                    put("imageMimeType", imageMimeType)
+                }
+            }.toString()
+            val req = Request.Builder()
+                .url("$cleanBase/api/app/video")
+                .addHeader("Authorization", "Bearer $firebaseIdToken")
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            val videoClient = client.newBuilder()
+                .readTimeout(150, TimeUnit.SECONDS)
+                .build()
+            videoClient.newCall(req).execute().use { res ->
+                val raw = res.body?.string().orEmpty()
+                val json = runCatching { JSONObject(raw) }.getOrNull()
+                if (!res.isSuccessful) {
+                    val parsedErr = json?.optString("error")?.ifBlank { null }
+                    val msg = parsedErr ?: if (res.code == 404) {
+                        "Backend Video endpoint (/api/app/video) not deployed yet on $cleanBase. Push & redeploy Render backend."
+                    } else {
+                        "Backend Video HTTP ${res.code}"
+                    }
+                    return@withContext Result.failure(IllegalStateException(msg))
+                }
+                val b64 = json?.optString("b64_json").orEmpty()
+                if (b64.isBlank()) {
+                    return@withContext Result.failure(IllegalStateException("Backend returned empty video data."))
+                }
+                val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                Result.success(
+                    BackendVideoResult(
+                        videoBytes = bytes,
+                        model = json?.optString("model", "hf/LTX-Video-Distilled").orEmpty(),
+                        videoUsed = json?.optLong("video_used", 0L) ?: 0L,
+                        videoLimit = json?.optLong("video_limit", 5L) ?: 5L,
+                        creditsBalance = json?.optLong("credits_balance", 0L) ?: 0L
+                    )
+                )
             }
         } catch (e: Exception) {
             Result.failure(e)

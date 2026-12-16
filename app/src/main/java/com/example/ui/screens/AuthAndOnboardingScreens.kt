@@ -484,7 +484,7 @@ fun AuthScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "AI Chat • Voice Core • 20 AI Tools • Developer API",
+                    text = "AI Chat • Voice • Image & Video • 21 AI Tools",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.primary,
                     textAlign = TextAlign.Center

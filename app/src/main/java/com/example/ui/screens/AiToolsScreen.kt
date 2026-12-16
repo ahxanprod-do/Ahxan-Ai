@@ -1,17 +1,25 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
+import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.MediaStore
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.widget.MediaController
+import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -30,7 +38,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -45,9 +52,13 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,7 +71,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +85,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.AhxanCatalog
@@ -89,7 +103,11 @@ import com.example.ui.theme.CyanPulse
 import com.example.ui.theme.VioletAurora
 import com.example.ui.viewmodel.ToolExecutionState
 import com.example.ui.viewmodel.ToolsViewModel
+import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun AiToolsHubScreen(
@@ -97,6 +115,8 @@ fun AiToolsHubScreen(
     toolsConfig: List<AiToolConfig>,
     models: List<AiModelConfig>,
     creditsBalance: Long,
+    videoUsed: Long = 0L,
+    videoLimit: Long = 5L,
     selectedTool: AiToolSpec?,
     onSelectTool: (AiToolSpec?) -> Unit,
     onOpenChatbot: () -> Unit
@@ -112,6 +132,8 @@ fun AiToolsHubScreen(
             configOverride = configOverride,
             models = models,
             creditsBalance = creditsBalance,
+            videoUsed = videoUsed,
+            videoLimit = videoLimit,
             viewModel = toolsViewModel,
             onBack = {
                 toolsViewModel.resetOutput()
@@ -152,9 +174,9 @@ fun AiToolsHubScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column {
-                    Text("20 AI Tools Suite", style = MaterialTheme.typography.headlineMedium)
+                    Text("${AhxanCatalog.tools.size} AI Tools Suite", style = MaterialTheme.typography.headlineMedium)
                     Text(
-                        text = "$creditsBalance credits available",
+                        text = "$creditsBalance credits • Videos: $videoUsed/$videoLimit",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -166,7 +188,7 @@ fun AiToolsHubScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Search tools (OCR, Image, Resume, Coding...)") },
+                placeholder = { Text("Search tools (Video, Image, OCR, Coding...)") },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                 singleLine = true,
                 shape = RoundedCornerShape(16.dp),
@@ -197,8 +219,9 @@ fun AiToolsHubScreen(
                 items(filteredTools, key = { it.toolId }) { tool ->
                     val cost = toolsConfig.firstOrNull { it.toolId == tool.toolId }?.creditCost
                         ?: tool.defaultCreditCost
+                    val isVisualCreative = tool.mode == ToolMode.IMAGE_GEN || tool.mode == ToolMode.VIDEO_GEN
                     GlassCard(
-                        borderHighlight = tool.mode == ToolMode.IMAGE_GEN,
+                        borderHighlight = isVisualCreative,
                         onClick = {
                             if (tool.toolId == "ai_chatbot") onOpenChatbot()
                             else {
@@ -217,7 +240,7 @@ fun AiToolsHubScreen(
                         ) {
                             GlassBadge(
                                 label = tool.category,
-                                color = if (tool.mode == ToolMode.IMAGE_GEN) VioletAurora else CyanPulse
+                                color = if (isVisualCreative) VioletAurora else CyanPulse
                             )
                             Text(
                                 text = "$cost cr",
@@ -254,10 +277,13 @@ fun ToolDetailScreen(
     configOverride: AiToolConfig?,
     models: List<AiModelConfig>,
     creditsBalance: Long,
+    videoUsed: Long = 0L,
+    videoLimit: Long = 5L,
     viewModel: ToolsViewModel,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val state by viewModel.executionState.collectAsStateWithLifecycle()
 
     val defaultModel = configOverride?.assignedModelId ?: tool.defaultModelId
@@ -381,13 +407,20 @@ fun ToolDetailScreen(
                     Column {
                         Text(tool.name, style = MaterialTheme.typography.titleLarge)
                         Text(
-                            text = "$creditsBalance credits left • Costs $creditCost cr",
+                            text = if (tool.mode == ToolMode.VIDEO_GEN) {
+                                "$creditsBalance cr left • $creditCost cr • Videos: $videoUsed/$videoLimit"
+                            } else {
+                                "$creditsBalance credits left • Costs $creditCost cr"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
                 }
-                GlassBadge(label = tool.category)
+                GlassBadge(
+                    label = if (tool.mode == ToolMode.VIDEO_GEN) "Videos $videoUsed/$videoLimit" else tool.category,
+                    color = if (tool.mode == ToolMode.VIDEO_GEN) VioletAurora else CyanPulse
+                )
             }
 
             Text(
@@ -396,7 +429,7 @@ fun ToolDetailScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            if (tool.mode != ToolMode.IMAGE_GEN) {
+            if (tool.mode != ToolMode.IMAGE_GEN && tool.mode != ToolMode.VIDEO_GEN) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(textModels, key = { it.modelId }) { model ->
                         FilterChip(
@@ -421,7 +454,7 @@ fun ToolDetailScreen(
                         .testTag("tool_prompt_input")
                 )
 
-                if (tool.mode == ToolMode.IMAGE_VISION || tool.mode == ToolMode.IMAGE_GEN) {
+                if (tool.mode == ToolMode.IMAGE_VISION || tool.mode == ToolMode.IMAGE_GEN || tool.mode == ToolMode.VIDEO_GEN) {
                     Spacer(Modifier.height(10.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -521,13 +554,18 @@ fun ToolDetailScreen(
                 ToolExecutionState.Idle -> Unit
                 ToolExecutionState.Loading -> {
                     GlassCard(borderHighlight = true, modifier = Modifier.fillMaxWidth()) {
+                        val loadingMessage = when (tool.mode) {
+                            ToolMode.IMAGE_GEN -> "Synthesizing image via Hugging Face (up to 60s)..."
+                            ToolMode.VIDEO_GEN -> "Generating AI Video via Hugging Face (up to 90s)..."
+                            else -> "Generating response..."
+                        }
+                        val isMediaTool = tool.mode == ToolMode.IMAGE_GEN || tool.mode == ToolMode.VIDEO_GEN
                         Text(
-                            text = if (tool.mode == ToolMode.IMAGE_GEN) "Synthesizing image (up to 60s)..."
-                            else "Generating response...",
+                            text = loadingMessage,
                             style = MaterialTheme.typography.titleMedium
                         )
                         Spacer(Modifier.height(12.dp))
-                        ShimmerPlaceholder(height = if (tool.mode == ToolMode.IMAGE_GEN) 220.dp else 120.dp)
+                        ShimmerPlaceholder(height = if (isMediaTool) 220.dp else 120.dp)
                     }
                 }
                 is ToolExecutionState.Streaming -> {
@@ -568,7 +606,33 @@ fun ToolDetailScreen(
                 }
                 is ToolExecutionState.ImageSuccess -> {
                     GlassCard(borderHighlight = true, modifier = Modifier.fillMaxWidth()) {
-                        Text("Generated Image", style = MaterialTheme.typography.titleMedium)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Generated Image", style = MaterialTheme.typography.titleMedium)
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        val savedPath = saveBitmapToGallery(context, current.bitmap)
+                                        Toast.makeText(
+                                            context,
+                                            if (savedPath != null) "Image saved to $savedPath" else "Could not save image",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("tool_save_image_button")
+                            ) {
+                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Save")
+                            }
+                        }
                         Spacer(Modifier.height(10.dp))
                         Image(
                             bitmap = current.bitmap.asImageBitmap(),
@@ -577,6 +641,140 @@ fun ToolDetailScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(16.dp))
+                        )
+                    }
+                }
+                is ToolExecutionState.VideoSuccess -> {
+                    val videoFile by produceState<File?>(initialValue = null, current.videoBytes) {
+                        value = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val f = File(
+                                    context.cacheDir,
+                                    "ahxan_ai_video_${current.videoBytes.contentHashCode()}.mp4"
+                                )
+                                f.writeBytes(current.videoBytes)
+                                f
+                            }.getOrNull()
+                        }
+                    }
+                    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
+
+                    GlassCard(borderHighlight = true, modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Videocam,
+                                    contentDescription = null,
+                                    tint = VioletAurora
+                                )
+                                Column {
+                                    Text("Generated AI Video", style = MaterialTheme.typography.titleMedium)
+                                    Text(
+                                        text = "${current.model} • Quota: ${current.videoUsed}/${current.videoLimit}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            GlassBadge(
+                                label = "${current.videoUsed}/${current.videoLimit}",
+                                color = VioletAurora
+                            )
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+                        if (videoFile == null) {
+                            ShimmerPlaceholder(height = 240.dp)
+                        } else {
+                            AndroidView(
+                                factory = { ctx ->
+                                    VideoView(ctx).apply {
+                                        val controller = MediaController(ctx)
+                                        controller.setAnchorView(this)
+                                        setMediaController(controller)
+                                        setOnPreparedListener { mp: MediaPlayer ->
+                                            mp.isLooping = true
+                                            start()
+                                        }
+                                        setVideoURI(Uri.fromFile(videoFile))
+                                        videoViewRef = this
+                                    }
+                                },
+                                update = { view ->
+                                    videoViewRef = view
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(260.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .testTag("tool_generated_video_player")
+                            )
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    videoViewRef?.let { vv ->
+                                        vv.seekTo(0)
+                                        vv.start()
+                                    }
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("tool_replay_video_button")
+                            ) {
+                                Icon(Icons.Rounded.Replay, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Replay")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    videoViewRef?.let { vv ->
+                                        if (vv.isPlaying) vv.pause() else vv.start()
+                                    }
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("tool_play_pause_video_button")
+                            ) {
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Play / Pause")
+                            }
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+                        GradientPrimaryButton(
+                            text = "Save MP4 Video",
+                            icon = Icons.Rounded.Download,
+                            onClick = {
+                                scope.launch {
+                                    val savedPath = saveVideoToGallery(context, current.videoBytes)
+                                    Toast.makeText(
+                                        context,
+                                        if (savedPath != null) "Video saved to $savedPath" else "Could not save video",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("tool_save_video_button")
                         )
                     }
                 }
@@ -599,4 +797,62 @@ fun ToolDetailScreen(
             Spacer(Modifier.height(24.dp))
         }
     }
+}
+
+private suspend fun saveBitmapToGallery(context: Context, bitmap: Bitmap): String? = withContext(Dispatchers.IO) {
+    runCatching {
+        val fileName = "AhxanAI_Image_${System.currentTimeMillis()}.png"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/AhxanAI")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@runCatching null
+            resolver.openOutputStream(uri)?.use { out ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            "Pictures/AhxanAI"
+        } else {
+            val dir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: context.filesDir
+            val outFile = File(dir, fileName)
+            outFile.outputStream().use { out ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            outFile.name
+        }
+    }.getOrNull()
+}
+
+private suspend fun saveVideoToGallery(context: Context, videoBytes: ByteArray): String? = withContext(Dispatchers.IO) {
+    runCatching {
+        val fileName = "AhxanAI_Video_${System.currentTimeMillis()}.mp4"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/AhxanAI")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return@runCatching null
+            resolver.openOutputStream(uri)?.use { out ->
+                out.write(videoBytes)
+            }
+            values.clear()
+            values.put(MediaStore.Video.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            "Movies/AhxanAI"
+        } else {
+            val dir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
+            val outFile = File(dir, fileName)
+            outFile.writeBytes(videoBytes)
+            outFile.name
+        }
+    }.getOrNull()
 }

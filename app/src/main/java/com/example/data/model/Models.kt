@@ -19,6 +19,8 @@ data class UserProfile(
     val monthlyCreditsLimit: Long = 100L,
     val apiRequestsUsed: Long = 0L,
     val apiRequestsLimit: Long = 100L,
+    val videoGenerationsUsed: Long = 0L,
+    val videoGenerationsLimit: Long = 5L,
     val role: String = "user",
     val suspended: Boolean = false,
     val preferredTheme: String = "dark",
@@ -139,13 +141,17 @@ data class SubscriptionPlan(
     val priceInr: Long = 0L,
     val creditsPerMonth: Long = 100L,
     val apiRequestsPerMonth: Long = 100L,
+    val videoLimitPerMonth: Long = 0L,
     val maxApiKeys: Long = 1L,
     val modelsLabel: String = "Basic AI models",
     val customPricing: Boolean = false,
     val enabled: Boolean = true,
     val sortOrder: Long = 0L,
     @ServerTimestamp val updatedAt: Timestamp? = null
-)
+) {
+    fun effectiveVideoLimit(): Long =
+        videoLimitPerMonth.takeIf { it > 0L } ?: AhxanCatalog.defaultVideoLimitForPlan(id)
+}
 
 @Keep
 @IgnoreExtraProperties
@@ -185,7 +191,7 @@ data class AppConfig(
     val maintenanceMode: Boolean = false,
     val maintenanceMessage: String = "AhxanAI Lab is undergoing scheduled upgrades. Please check back shortly.",
     val bannerTitle: String = "AhxanAI Lab v1.0 Live",
-    val bannerSubtitle: String = "20 AI Tools, Voice Core & Developer API Gateway ready.",
+    val bannerSubtitle: String = "21 AI Tools, AI Video, Voice Core & Developer API Gateway ready.",
     val bannerEnabled: Boolean = true,
     val announcementText: String = "Welcome to AhxanAI Lab! Free tier includes 100 monthly credits and 1 Developer API key.",
     val faqsSummary: String = "Q: How do credits work?\nA: Credits reset monthly per plan.\n\nQ: How are PayZapi payments verified?\nA: Directly via backend /check polling with zero webhooks.",
@@ -208,6 +214,7 @@ data class AuditLog(
 enum class ToolMode {
     TEXT,
     IMAGE_GEN,
+    VIDEO_GEN,
     IMAGE_VISION,
     VOICE_TTS,
     SPEECH_STT
@@ -226,13 +233,23 @@ data class AiToolSpec(
 )
 
 object AhxanCatalog {
+    fun defaultVideoLimitForPlan(planId: String): Long = when (planId.lowercase()) {
+        "free" -> 5L
+        "starter" -> 25L
+        "creator" -> 100L
+        "pro" -> 300L
+        "ultra" -> 1000L
+        "enterprise" -> 5000L
+        else -> 5L
+    }
+
     val defaultPlans = listOf(
-        SubscriptionPlan("free", "FREE", 0L, 100L, 100L, 1L, "Basic AI models", false, true, 0L),
-        SubscriptionPlan("starter", "STARTER", 99L, 1000L, 1000L, 2L, "Standard models", false, true, 1L),
-        SubscriptionPlan("creator", "CREATOR", 299L, 5000L, 5000L, 5L, "Extended model options", false, true, 2L),
-        SubscriptionPlan("pro", "PRO", 799L, 20000L, 20000L, 10L, "Priority & advanced models", false, true, 3L),
-        SubscriptionPlan("ultra", "ULTRA", 1499L, 50000L, 50000L, 25L, "High-throughput configurable limits", false, true, 4L),
-        SubscriptionPlan("enterprise", "ENTERPRISE", 0L, 250000L, 250000L, 100L, "Custom credits, requests & SLA", true, true, 5L)
+        SubscriptionPlan("free", "FREE", 0L, 100L, 100L, 5L, 1L, "Basic AI models + 5 AI videos", false, true, 0L),
+        SubscriptionPlan("starter", "STARTER", 99L, 1000L, 1000L, 25L, 2L, "Standard models + 25 AI videos", false, true, 1L),
+        SubscriptionPlan("creator", "CREATOR", 299L, 5000L, 5000L, 100L, 5L, "Extended models + 100 AI videos", false, true, 2L),
+        SubscriptionPlan("pro", "PRO", 799L, 20000L, 20000L, 300L, 10L, "Priority models + 300 AI videos", false, true, 3L),
+        SubscriptionPlan("ultra", "ULTRA", 1499L, 50000L, 50000L, 1000L, 25L, "High-throughput + 1,000 AI videos", false, true, 4L),
+        SubscriptionPlan("enterprise", "ENTERPRISE", 0L, 250000L, 250000L, 5000L, 100L, "Custom credits, 5,000+ AI videos & SLA", true, true, 5L)
     )
 
     val defaultModels = listOf(
@@ -333,6 +350,17 @@ object AhxanCatalog {
             defaultModelId = "gemini-nano-banana-2.1",
             mode = ToolMode.IMAGE_GEN,
             systemPrompt = "Generate a crisp, vivid visual matching the user's description."
+        ),
+        AiToolSpec(
+            toolId = "ai_video_generator",
+            name = "AI Video Generator",
+            category = "Creative",
+            description = "Create smooth AI videos from text or reference photos via Hugging Face.",
+            inputHint = "Describe camera motion, scene, action, and lighting (Hinglish supported)...",
+            defaultCreditCost = 10L,
+            defaultModelId = "hf-ltx-video",
+            mode = ToolMode.VIDEO_GEN,
+            systemPrompt = "Generate a smooth cinematic video matching the prompt."
         ),
         AiToolSpec(
             toolId = "ai_voice_generator",

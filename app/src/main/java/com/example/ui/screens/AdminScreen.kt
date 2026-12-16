@@ -813,6 +813,9 @@ private fun AdminPlanCard(plan: SubscriptionPlan, onSave: (SubscriptionPlan) -> 
     var priceText by remember(plan.priceInr) { mutableStateOf(plan.priceInr.toString()) }
     var creditsText by remember(plan.creditsPerMonth) { mutableStateOf(plan.creditsPerMonth.toString()) }
     var apiReqsText by remember(plan.apiRequestsPerMonth) { mutableStateOf(plan.apiRequestsPerMonth.toString()) }
+    var videoLimitText by remember(plan.videoLimitPerMonth, plan.id) {
+        mutableStateOf(plan.effectiveVideoLimit().toString())
+    }
     var enabled by remember(plan.enabled) { mutableStateOf(plan.enabled) }
 
     GlassCard(
@@ -848,10 +851,20 @@ private fun AdminPlanCard(plan: SubscriptionPlan, onSave: (SubscriptionPlan) -> 
                 singleLine = true,
                 modifier = Modifier.weight(1f)
             )
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
                 value = apiReqsText,
                 onValueChange = { apiReqsText = it.filter { c -> c.isDigit() } },
                 label = { Text("API/mo") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = videoLimitText,
+                onValueChange = { videoLimitText = it.filter { c -> c.isDigit() } },
+                label = { Text("Videos/mo") },
                 singleLine = true,
                 modifier = Modifier.weight(1f)
             )
@@ -864,6 +877,7 @@ private fun AdminPlanCard(plan: SubscriptionPlan, onSave: (SubscriptionPlan) -> 
                         priceInr = priceText.toLongOrNull() ?: plan.priceInr,
                         creditsPerMonth = creditsText.toLongOrNull() ?: plan.creditsPerMonth,
                         apiRequestsPerMonth = apiReqsText.toLongOrNull() ?: plan.apiRequestsPerMonth,
+                        videoLimitPerMonth = videoLimitText.toLongOrNull() ?: plan.effectiveVideoLimit(),
                         enabled = enabled
                     )
                 )

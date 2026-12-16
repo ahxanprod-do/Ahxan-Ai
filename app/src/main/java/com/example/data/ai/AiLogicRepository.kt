@@ -5,7 +5,10 @@ import android.graphics.BitmapFactory
 import android.os.Build
 import android.util.Base64
 import android.util.Log
+import com.example.BuildConfig
+import com.example.core.AppCheckState
 import com.example.data.network.BackendClient
+import com.example.data.network.BackendVideoResult
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -57,8 +60,10 @@ class AiLogicRepository(
     @Volatile
     var backendBaseUrl: String = "https://ahxanai-backend.onrender.com"
 
-    @Volatile
-    private var appCheckRejectedOnDevice: Boolean = false
+    companion object {
+        @Volatile
+        private var appCheckRejectedOnDevice: Boolean = false
+    }
 
     private fun buildTextModel(modelName: String, systemPrompt: String?): GenerativeModel {
         val level = when (modelName) {
@@ -112,6 +117,9 @@ class AiLogicRepository(
     private fun canUseBackendFallback(): Boolean =
         backendClient != null && firebaseAuth?.currentUser != null
 
+    private fun shouldPreferBackendDirectly(): Boolean =
+        canUseBackendFallback() && (appCheckRejectedOnDevice || (BuildConfig.DEBUG && !AppCheckState.hasIntentDebugToken))
+
     private fun mapModelForBackend(modelId: String, preferFast: Boolean = false): String {
         if (preferFast) return "gemini-2.5-flash-lite"
         return when (modelId) {
@@ -154,6 +162,35 @@ class AiLogicRepository(
             ?: throw IllegalStateException("Could not obtain Firebase auth token.")
     }
 
+    private fun streamBackendTextFallback(
+        modelId: String,
+        systemPrompt: String,
+        historyPairs: List<Pair<String, String>>,
+        prompt: String,
+        attachedBitmap: Bitmap?,
+        preferFast: Boolean = false
+    ): Flow<String> = flow {
+        val client = backendClient
+            ?: throw IllegalStateException("Backend client unavailable.")
+        val token = getFirebaseIdTokenOrThrow()
+        val imgB64 = encodeBitmapToJpegBase64(attachedBitmap)
+        val mappedModel = mapModelForBackend(modelId, preferFast = preferFast)
+        withTimeout(BACKEND_AI_TIMEOUT_MS) {
+            client.streamAppAiReply(
+                baseUrl = backendBaseUrl,
+                firebaseIdToken = token,
+                modelId = mappedModel,
+                systemInstruction = systemPrompt,
+                historyPairs = historyPairs,
+                prompt = prompt,
+                imageBase64 = imgB64,
+                imageMimeType = "image/jpeg"
+            ).collect { partial ->
+                emit(partial)
+            }
+        }
+    }
+
     private suspend fun callBackendTextFallback(
         modelId: String,
         systemPrompt: String,
@@ -163,7 +200,7 @@ class AiLogicRepository(
         preferFast: Boolean = false
     ): String {
         val client = backendClient
-            ?: throw IllegalStateException("Backend client unavailable for App Check fallback.")
+            ?: throw IllegalStateException("Backend client unavailable.")
         val token = getFirebaseIdTokenOrThrow()
         val imgB64 = encodeBitmapToJpegBase64(attachedBitmap)
         val mappedModel = mapModelForBackend(modelId, preferFast = preferFast)
@@ -186,7 +223,7 @@ class AiLogicRepository(
         referenceBitmap: Bitmap?
     ): Bitmap {
         val client = backendClient
-            ?: throw IllegalStateException("Backend client unavailable for App Check fallback.")
+            ?: throw IllegalStateException("Backend client unavailable.")
         val token = getFirebaseIdTokenOrThrow()
         val refB64 = encodeBitmapToJpegBase64(referenceBitmap)
         val bytes = withTimeout(BACKEND_AI_TIMEOUT_MS) {
@@ -265,15 +302,14 @@ class AiLogicRepository(
         systemPrompt: String = "You are AhxanAI Lab, a helpful, concise, high-precision AI assistant. Format code in Markdown fenced blocks."
     ): Flow<String> = flow {
         val cleanMsg = userMessage.ifBlank { "Analyze the attached image." }
-        if (appCheckRejectedOnDevice && canUseBackendFallback()) {
-            val fallbackReply = callBackendTextFallback(
+        if (shouldPreferBackendDirectly()) {
+            streamBackendTextFallback(
                 modelId = modelId,
                 systemPrompt = systemPrompt,
                 historyPairs = historyPairs,
                 prompt = cleanMsg,
                 attachedBitmap = attachedBitmap
-            )
-            if (fallbackReply.isNotBlank()) emit(fallbackReply)
+            ).collect { emit(it) }
             return@flow
         }
 
@@ -298,19 +334,16 @@ class AiLogicRepository(
             }
         } catch (e: Exception) {
             if (e is CancellationException && e !is TimeoutCancellationException) throw e
-            if (isAppCheckFailure(e) && canUseBackendFallback()) {
-                appCheckRejectedOnDevice = true
-                Log.w(TAG, "App Check rejected client; routing chat via authenticated backend", e)
-                val fallbackReply = callBackendTextFallback(
+            if (canUseBackendFallback() && accumulated.isEmpty()) {
+                if (isAppCheckFailure(e)) appCheckRejectedOnDevice = true
+                Log.w(TAG, "Client AI chat fallback to streaming backend", e)
+                streamBackendTextFallback(
                     modelId = modelId,
                     systemPrompt = systemPrompt,
                     historyPairs = historyPairs,
                     prompt = cleanMsg,
                     attachedBitmap = attachedBitmap
-                )
-                if (fallbackReply.isNotBlank()) {
-                    emit(fallbackReply)
-                }
+                ).collect { emit(it) }
             } else {
                 throw e
             }
@@ -323,15 +356,14 @@ class AiLogicRepository(
         userPrompt: String,
         attachedBitmap: Bitmap? = null
     ): Flow<String> = flow {
-        if (appCheckRejectedOnDevice && canUseBackendFallback()) {
-            val fallbackReply = callBackendTextFallback(
+        if (shouldPreferBackendDirectly()) {
+            streamBackendTextFallback(
                 modelId = modelId,
                 systemPrompt = systemPrompt,
                 historyPairs = emptyList(),
                 prompt = userPrompt,
                 attachedBitmap = attachedBitmap
-            )
-            if (fallbackReply.isNotBlank()) emit(fallbackReply)
+            ).collect { emit(it) }
             return@flow
         }
 
@@ -353,19 +385,16 @@ class AiLogicRepository(
             }
         } catch (e: Exception) {
             if (e is CancellationException && e !is TimeoutCancellationException) throw e
-            if (isAppCheckFailure(e) && canUseBackendFallback()) {
-                appCheckRejectedOnDevice = true
-                Log.w(TAG, "App Check rejected client; routing tool via authenticated backend", e)
-                val fallbackReply = callBackendTextFallback(
+            if (canUseBackendFallback() && accumulated.isEmpty()) {
+                if (isAppCheckFailure(e)) appCheckRejectedOnDevice = true
+                Log.w(TAG, "Client AI tool fallback to streaming backend", e)
+                streamBackendTextFallback(
                     modelId = modelId,
                     systemPrompt = systemPrompt,
                     historyPairs = emptyList(),
                     prompt = userPrompt,
                     attachedBitmap = attachedBitmap
-                )
-                if (fallbackReply.isNotBlank()) {
-                    emit(fallbackReply)
-                }
+                ).collect { emit(it) }
             } else {
                 throw e
             }
@@ -378,7 +407,7 @@ class AiLogicRepository(
         spokenText: String
     ): String {
         val sys = "You are AhxanAI Voice Assistant. Respond conversationally, clearly, and concisely in plain spoken prose without markdown symbols or asterisks so text-to-speech reads naturally."
-        if (appCheckRejectedOnDevice && canUseBackendFallback()) {
+        if (shouldPreferBackendDirectly()) {
             return callBackendTextFallback(
                 modelId = modelId,
                 systemPrompt = sys,
@@ -398,9 +427,9 @@ class AiLogicRepository(
             response.text?.trim().orEmpty()
         } catch (e: Exception) {
             if (e is CancellationException && e !is TimeoutCancellationException) throw e
-            if (isAppCheckFailure(e) && canUseBackendFallback()) {
-                appCheckRejectedOnDevice = true
-                Log.w(TAG, "App Check rejected client; routing voice query via authenticated backend", e)
+            if (canUseBackendFallback()) {
+                if (isAppCheckFailure(e)) appCheckRejectedOnDevice = true
+                Log.w(TAG, "Routing voice query via authenticated backend", e)
                 callBackendTextFallback(
                     modelId = modelId,
                     systemPrompt = sys,
@@ -416,7 +445,7 @@ class AiLogicRepository(
     }
 
     suspend fun generateImage(prompt: String, referenceBitmap: Bitmap? = null): Bitmap {
-        if (appCheckRejectedOnDevice && canUseBackendFallback()) {
+        if (canUseBackendFallback()) {
             return callBackendImageFallback(prompt, referenceBitmap)
         }
 
@@ -439,13 +468,28 @@ class AiLogicRepository(
             }
         } catch (e: Exception) {
             if (e is CancellationException && e !is TimeoutCancellationException) throw e
-            if (isAppCheckFailure(e) && canUseBackendFallback()) {
-                appCheckRejectedOnDevice = true
-                Log.w(TAG, "App Check rejected client; routing image generation via authenticated backend", e)
+            if (canUseBackendFallback()) {
+                if (isAppCheckFailure(e)) appCheckRejectedOnDevice = true
                 callBackendImageFallback(prompt, referenceBitmap)
             } else {
                 throw e
             }
+        }
+    }
+
+    suspend fun generateVideo(prompt: String, referenceBitmap: Bitmap? = null): BackendVideoResult {
+        val client = backendClient
+            ?: throw IllegalStateException("Backend client unavailable.")
+        val token = getFirebaseIdTokenOrThrow()
+        val refB64 = encodeBitmapToJpegBase64(referenceBitmap)
+        return withTimeout(155_000L) {
+            client.generateAppAiVideo(
+                baseUrl = backendBaseUrl,
+                firebaseIdToken = token,
+                prompt = prompt,
+                imageBase64 = refB64,
+                imageMimeType = "image/jpeg"
+            ).getOrThrow()
         }
     }
 }

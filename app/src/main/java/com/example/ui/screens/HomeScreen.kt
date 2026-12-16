@@ -286,7 +286,7 @@ fun HomeScreen(
                                 color = Color.White
                             )
                             Text(
-                                text = "Powered by Gemini 4 Hydrogen & 20 specialized AI tools",
+                                text = "Powered by Gemini 4 Hydrogen & ${AhxanCatalog.tools.size} specialized AI tools",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFFBAE6FD)
                             )
@@ -406,8 +406,10 @@ fun HomeScreen(
                             )
                         }
                         Spacer(Modifier.height(4.dp))
+                        val videoLimit = userProfile?.videoGenerationsLimit
+                            ?: AhxanCatalog.defaultVideoLimitForPlan(userProfile?.planId ?: "free")
                         Text(
-                            text = "Plan: $planName • API: ${userProfile?.apiRequestsUsed ?: 0}/${userProfile?.apiRequestsLimit ?: 100}",
+                            text = "Plan: $planName • API: ${userProfile?.apiRequestsUsed ?: 0}/${userProfile?.apiRequestsLimit ?: 100} • Videos: ${userProfile?.videoGenerationsUsed ?: 0}/$videoLimit",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
